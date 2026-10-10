@@ -19,6 +19,10 @@ def test_default_config_loads_safely():
     assert "ETHUSDT" in config.default_symbols
     assert config.default_interval == "1h"
     assert config.default_candle_limit == 100
+    assert config.market_data_cache_enabled is True
+    assert config.market_data_cache_ttl_seconds == 60.0
+    assert config.market_data_cache_max_entries == 100
+    assert config.market_data_freshness_max_age_seconds == 300.0
 
 
 def test_custom_environment_overrides(monkeypatch):
@@ -31,6 +35,10 @@ def test_custom_environment_overrides(monkeypatch):
     monkeypatch.setenv("INITIAL_PAPER_BALANCE", "50000.5")
     monkeypatch.setenv("DEFAULT_INTERVAL", "4h")
     monkeypatch.setenv("DEFAULT_CANDLE_LIMIT", "250")
+    monkeypatch.setenv("MARKET_DATA_CACHE_ENABLED", "false")
+    monkeypatch.setenv("MARKET_DATA_CACHE_TTL_SECONDS", "120.0")
+    monkeypatch.setenv("MARKET_DATA_CACHE_MAX_ENTRIES", "500")
+    monkeypatch.setenv("MARKET_DATA_FRESHNESS_MAX_AGE_SECONDS", "600.0")
 
     config = load_config()
 
@@ -42,6 +50,11 @@ def test_custom_environment_overrides(monkeypatch):
     assert config.initial_paper_balance == 50000.5
     assert config.default_interval == "4h"
     assert config.default_candle_limit == 250
+    assert config.market_data_cache_enabled is False
+    assert config.market_data_cache_ttl_seconds == 120.0
+    assert config.market_data_cache_max_entries == 500
+    assert config.market_data_freshness_max_age_seconds == 600.0
+
 
 
 def test_safety_guardrail_prevents_disabling_paper_trading(monkeypatch):
@@ -93,6 +106,43 @@ def test_invalid_candle_limit_raises_error(monkeypatch, invalid_limit):
         load_config()
 
 
+def test_invalid_cache_settings_raise_error(monkeypatch):
+    """Ensure non-positive cache TTL or capacity fails validation."""
+    monkeypatch.setenv("MARKET_DATA_CACHE_TTL_SECONDS", "-1.0")
+    with pytest.raises(ValueError, match="MARKET_DATA_CACHE_TTL_SECONDS must be greater than zero"):
+        load_config()
+
+    monkeypatch.setenv("MARKET_DATA_CACHE_TTL_SECONDS", "60.0")
+    monkeypatch.setenv("MARKET_DATA_CACHE_MAX_ENTRIES", "0")
+    with pytest.raises(ValueError, match="MARKET_DATA_CACHE_MAX_ENTRIES must be greater than zero"):
+        load_config()
+
+
+def test_invalid_freshness_settings_raise_error(monkeypatch):
+    """Ensure non-positive freshness threshold fails validation."""
+    monkeypatch.setenv("MARKET_DATA_FRESHNESS_MAX_AGE_SECONDS", "0")
+    with pytest.raises(ValueError, match="MARKET_DATA_FRESHNESS_MAX_AGE_SECONDS must be greater than zero"):
+        load_config()
+
+
+def test_config_boundary_positive_values(monkeypatch):
+    """Valid positive boundary values succeed validation."""
+    monkeypatch.setenv("MARKET_DATA_CACHE_TTL_SECONDS", "0.001")
+    monkeypatch.setenv("MARKET_DATA_CACHE_MAX_ENTRIES", "1")
+    monkeypatch.setenv("MARKET_DATA_FRESHNESS_MAX_AGE_SECONDS", "0.001")
+    monkeypatch.setenv("DEFAULT_CANDLE_LIMIT", "1")
+
+    cfg = load_config()
+    assert cfg.market_data_cache_ttl_seconds == 0.001
+    assert cfg.market_data_cache_max_entries == 1
+    assert cfg.market_data_freshness_max_age_seconds == 0.001
+    assert cfg.default_candle_limit == 1
+
+    monkeypatch.setenv("DEFAULT_CANDLE_LIMIT", "1000")
+    cfg_max = load_config()
+    assert cfg_max.default_candle_limit == 1000
+
+
 def test_env_example_matches_config_keys():
     """Verify that .env.example contains the expected configuration keys and no secrets."""
     env_example_path = ROOT_DIR / ".env.example"
@@ -108,6 +158,10 @@ def test_env_example_matches_config_keys():
         "DEFAULT_SYMBOLS",
         "DEFAULT_INTERVAL",
         "DEFAULT_CANDLE_LIMIT",
+        "MARKET_DATA_CACHE_ENABLED",
+        "MARKET_DATA_CACHE_TTL_SECONDS",
+        "MARKET_DATA_CACHE_MAX_ENTRIES",
+        "MARKET_DATA_FRESHNESS_MAX_AGE_SECONDS",
         "PAPER_TRADING_ENABLED",
         "INITIAL_PAPER_BALANCE",
         "BASE_CURRENCY",

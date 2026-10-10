@@ -382,6 +382,35 @@ def parse_candles_response(
 class CandlestickClient(BinanceMarketDataClient):
     """Client for retrieving and validating Binance Spot candlestick (OHLCV) data."""
 
+    def __init__(
+        self,
+        config: AppConfig | None = None,
+        session: requests.Session | None = None,
+        cache: Any = None,
+    ) -> None:
+        """Initialize candlestick client with optional custom configuration, session, and cache."""
+        super().__init__(config=config, session=session)
+        if cache is not None:
+            self._cache = cache
+        elif self.config.market_data_cache_enabled:
+            from src.cache import MarketDataCache
+            self._cache = MarketDataCache(
+                ttl_seconds=self.config.market_data_cache_ttl_seconds,
+                max_entries=self.config.market_data_cache_max_entries,
+            )
+        else:
+            self._cache = None
+
+    @property
+    def cache(self) -> Any:
+        """Access underlying market data cache instance, if enabled."""
+        return self._cache
+
+    def clear_cache(self) -> None:
+        """Clear cached market data entries."""
+        if self._cache is not None:
+            self._cache.clear()
+
     def get_candles(
         self,
         symbol: str,
@@ -390,6 +419,8 @@ class CandlestickClient(BinanceMarketDataClient):
         *,
         now_ms: int | None = None,
         closed_only: bool = False,
+        use_cache: bool = True,
+        force_refresh: bool = False,
     ) -> list[Candle]:
         """Fetch and validate candlestick data for a single trading pair and timeframe.
 
@@ -399,6 +430,8 @@ class CandlestickClient(BinanceMarketDataClient):
             limit: Number of candles (1 to 1000). Defaults to config.default_candle_limit.
             now_ms: Optional reference timestamp (epoch ms) for evaluating is_closed.
             closed_only: If True, returns only confirmed closed candles, omitting any active candle.
+            use_cache: If True and caching is enabled, attempts to read and write to cache.
+            force_refresh: If True, bypasses reading from cache, fetching fresh data from exchange.
 
         Returns:
             List of validated Candle objects in chronological order.
@@ -415,6 +448,21 @@ class CandlestickClient(BinanceMarketDataClient):
         valid_tf = validate_timeframe(tf)
         lim = limit if limit is not None else self.config.default_candle_limit
         valid_limit = validate_candle_limit(lim)
+
+        from src.cache import MarketDataCache
+        cache_key = MarketDataCache.build_key(
+            symbol=valid_symbol,
+            timeframe=valid_tf,
+            limit=valid_limit,
+            closed_only=closed_only,
+        )
+
+        # 1. Attempt cache lookup if enabled, not force-refreshing, and not using simulated now_ms
+        cache = getattr(self, "_cache", None)
+        if use_cache and cache is not None and not force_refresh and now_ms is None:
+            cached_candles = cache.get(cache_key)
+            if cached_candles is not None:
+                return cached_candles
 
         url = f"{self.config.binance_public_base_url}{KLINES_ENDPOINT}"
         params = {
@@ -461,6 +509,10 @@ class CandlestickClient(BinanceMarketDataClient):
         if closed_only:
             candles = [c for c in candles if c.is_closed]
 
+        # 2. Store in cache only after complete validation and filtering succeed
+        if use_cache and cache is not None and now_ms is None:
+            cache.set(cache_key, candles)
+
         return candles
 
     def get_multi_timeframe_candles(
@@ -471,6 +523,8 @@ class CandlestickClient(BinanceMarketDataClient):
         *,
         now_ms: int | None = None,
         closed_only: bool = False,
+        use_cache: bool = True,
+        force_refresh: bool = False,
     ) -> dict[str, list[Candle]]:
         """Fetch and validate candlestick data across multiple timeframes without duplicating logic.
 
@@ -480,6 +534,8 @@ class CandlestickClient(BinanceMarketDataClient):
             limit: Optional candle limit per timeframe.
             now_ms: Optional reference timestamp (epoch ms) for evaluating is_closed.
             closed_only: If True, returns only confirmed closed candles.
+            use_cache: If True, uses cached data if available.
+            force_refresh: If True, forces fresh fetch from exchange.
 
         Returns:
             Dictionary mapping normalized timeframe string to list of Candle objects.
@@ -496,6 +552,8 @@ class CandlestickClient(BinanceMarketDataClient):
                 limit=limit,
                 now_ms=now_ms,
                 closed_only=closed_only,
+                use_cache=use_cache,
+                force_refresh=force_refresh,
             )
         return results
 
@@ -507,6 +565,8 @@ class CandlestickClient(BinanceMarketDataClient):
         *,
         now_ms: int | None = None,
         closed_only: bool = False,
+        use_cache: bool = True,
+        force_refresh: bool = False,
     ) -> dict[str, list[Candle]]:
         """Fetch and validate candlestick data across multiple symbols.
 
@@ -516,6 +576,8 @@ class CandlestickClient(BinanceMarketDataClient):
             limit: Optional candle limit. Defaults to config.default_candle_limit.
             now_ms: Optional reference timestamp (epoch ms).
             closed_only: If True, returns only confirmed closed candles.
+            use_cache: If True, uses cached data if available.
+            force_refresh: If True, forces fresh fetch from exchange.
 
         Returns:
             Dictionary mapping normalized symbol string to list of Candle objects.
@@ -532,6 +594,8 @@ class CandlestickClient(BinanceMarketDataClient):
                 limit=limit,
                 now_ms=now_ms,
                 closed_only=closed_only,
+                use_cache=use_cache,
+                force_refresh=force_refresh,
             )
         return results
 
@@ -555,6 +619,7 @@ def fetch_candles(
     *,
     now_ms: int | None = None,
     closed_only: bool = False,
+    **kwargs: Any,
 ) -> list[Candle]:
     """Fetch candles for a single trading pair using default or provided client."""
     active_client = client or CandlestickClient(config=config)
@@ -564,6 +629,7 @@ def fetch_candles(
         limit=limit,
         now_ms=now_ms,
         closed_only=closed_only,
+        **kwargs,
     )
 
 
@@ -576,6 +642,7 @@ def fetch_multi_timeframe_candles(
     *,
     now_ms: int | None = None,
     closed_only: bool = False,
+    **kwargs: Any,
 ) -> dict[str, list[Candle]]:
     """Fetch candles across multiple timeframes for a trading pair."""
     active_client = client or CandlestickClient(config=config)
@@ -585,4 +652,5 @@ def fetch_multi_timeframe_candles(
         limit=limit,
         now_ms=now_ms,
         closed_only=closed_only,
+        **kwargs,
     )

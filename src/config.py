@@ -63,6 +63,27 @@ class AppConfig:
     base_currency: str = field(
         default_factory=lambda: os.getenv("BASE_CURRENCY", "USDT").strip().upper()
     )
+    market_data_cache_enabled: bool = field(
+        default_factory=lambda: os.getenv("MARKET_DATA_CACHE_ENABLED", "true")
+        .strip()
+        .lower()
+        in ("1", "true", "yes", "on")
+    )
+    market_data_cache_ttl_seconds: float = field(
+        default_factory=lambda: float(
+            os.getenv("MARKET_DATA_CACHE_TTL_SECONDS", "60.0")
+        )
+    )
+    market_data_cache_max_entries: int = field(
+        default_factory=lambda: int(
+            os.getenv("MARKET_DATA_CACHE_MAX_ENTRIES", "100")
+        )
+    )
+    market_data_freshness_max_age_seconds: float = field(
+        default_factory=lambda: float(
+            os.getenv("MARKET_DATA_FRESHNESS_MAX_AGE_SECONDS", "300.0")
+        )
+    )
 
     def validate(self) -> None:
         """Validate safety constraints and configuration parameters."""
@@ -78,6 +99,12 @@ class AppConfig:
             raise ValueError("DEFAULT_INTERVAL must not be empty.")
         if not (1 <= self.default_candle_limit <= 1000):
             raise ValueError("DEFAULT_CANDLE_LIMIT must be between 1 and 1000.")
+        if self.market_data_cache_ttl_seconds <= 0:
+            raise ValueError("MARKET_DATA_CACHE_TTL_SECONDS must be greater than zero.")
+        if self.market_data_cache_max_entries <= 0:
+            raise ValueError("MARKET_DATA_CACHE_MAX_ENTRIES must be greater than zero.")
+        if self.market_data_freshness_max_age_seconds <= 0:
+            raise ValueError("MARKET_DATA_FRESHNESS_MAX_AGE_SECONDS must be greater than zero.")
         if self.initial_paper_balance <= 0:
             raise ValueError("INITIAL_PAPER_BALANCE must be greater than zero.")
         if not self.paper_trading_enabled:

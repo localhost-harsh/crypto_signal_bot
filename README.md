@@ -29,14 +29,20 @@ crypto_signal_bot/
 │   └── BUG_LOG.md             # Bug tracker, root cause analyses, and regression tests
 ├── src/
 │   ├── __init__.py            # Application package and public exports
+│   ├── cache.py               # In-memory market data cache with LRU eviction and TTL
 │   ├── candlestick.py         # Binance public spot OHLCV candlestick ingestion & validation
 │   ├── config.py              # Environment settings loader and safety validation
-│   └── market_data.py         # Binance public spot market data ingestion
+│   ├── freshness.py           # Candlestick recency assessment and staleness detection
+│   ├── market_data.py         # Binance public spot market data ingestion
+│   └── synchronization.py     # Multi-timeframe alignment without lookahead bias
 └── tests/
     ├── __init__.py            # Automated test suite package
+    ├── test_cache.py          # Unit tests for in-memory cache and LRU eviction
     ├── test_candlestick.py    # Unit tests for candlestick ingestion and validation
     ├── test_config.py         # Configuration and safety guardrail tests
-    └── test_market_data.py    # Mocked tests for Binance market data ingestion
+    ├── test_freshness.py      # Unit tests for data freshness and staleness detection
+    ├── test_market_data.py    # Mocked tests for Binance market data ingestion
+    └── test_synchronization.py# Unit tests for multi-timeframe synchronization
 ```
 
 ---
@@ -172,6 +178,97 @@ mtf_candles = client.get_multi_timeframe_candles(
 )
 for tf, tf_candles in mtf_candles.items():
     print(f"Timeframe {tf}: {len(tf_candles)} closed candles loaded")
+```
+
+---
+
+## Market-Data Caching (`src.cache`)
+
+The `src.cache` module provides lightweight in-memory caching for candlestick queries:
+
+- **Parameter-Bound Keys**: Cache keys capture `symbol`, `timeframe`, `limit`, `closed_only`, and time boundaries.
+- **LRU Capacity Limits**: Automatically evicts least recently used items when `market_data_cache_max_entries` is reached, avoiding unbounded memory growth.
+- **TTL Expiration**: Configurable expiration (`MARKET_DATA_CACHE_TTL_SECONDS`, default 60s). Stale entries are never returned.
+- **Caller Mutation Isolation**: Stores immutable tuples and returns new list instances on lookup, protecting internal cache state against accidental caller mutation.
+- **Zero Failed Caching**: Failed HTTP requests, network timeouts, and invalid market data are never stored.
+- **Deterministic Testing**: Supports clock injection for reproducible time-dependent testing without arbitrary delays.
+
+### Caching Usage Example
+
+```python
+from src import CandlestickClient
+
+client = CandlestickClient()
+
+# 1. First retrieval fetches from Binance and caches result
+candles = client.get_candles("BTCUSDT", "1h", limit=50)
+
+# 2. Subsequent query within TTL returns immediately from memory
+cached = client.get_candles("BTCUSDT", "1h", limit=50)
+
+# 3. Force-refresh bypasses cache and updates it with fresh data
+fresh = client.get_candles("BTCUSDT", "1h", limit=50, force_refresh=True)
+
+# 4. Clear cache manually when needed
+client.clear_cache()
+```
+
+---
+
+## Multi-Timeframe Synchronization (`src.synchronization`)
+
+The `src.synchronization` module aligns candlestick series across multiple timeframes without array-index assumptions, data fabrication, or lookahead bias:
+
+- **Close-Time Alignment Convention**: Finalized bar values are only known when a candle completes. By default, synchronization uses `close_time`, matching each base candle with the latest confirmed candle in secondary timeframes where `c.close_time <= base_candle.close_time`.
+- **Anti-Lookahead Guarantee**: Future unclosed candles are never aligned with past timestamps. For strict lookahead-free signals, always use `alignment_key="close_time"`. The optional `alignment_key="open_time"` matches by interval start time and is reserved for display/bucket grouping, as historical closed bars sharing an open timestamp contain future bar data.
+- **Explicit Missing Data**: Gaps and missing periods are represented as `None` rather than artificially fabricated candles.
+- **Chronological & Duplicate Validation**: Rejects duplicated timestamps and non-chronological sequences with `ValidationError`.
+
+### Synchronization Usage Example
+
+```python
+from src import CandlestickClient, synchronize_timeframes
+
+client = CandlestickClient()
+series = client.get_multi_timeframe_candles("BTCUSDT", timeframes=["15m", "1h", "4h"], limit=50)
+
+# Synchronize 1h and 4h series relative to 15m base bars
+aligned_bars = synchronize_timeframes(series, base_timeframe="15m")
+
+for bar in aligned_bars:
+    base = bar.base_candle
+    h1 = bar.get("1h")
+    h4 = bar.get("4h")
+    print(f"Timestamp {bar.timestamp} | 15m Close: {base.close} | 1h Confirmed: {h1.close if h1 else 'None'}")
+```
+
+---
+
+## Market-Data Freshness Assessment (`src.freshness`)
+
+The `src.freshness` module validates whether market data is sufficiently recent for trading decisions:
+
+- **Forming vs Completed Distinction**: Correctly evaluates completed candles against `close_time` and actively forming candles within `open_time..close_time`.
+- **Delayed & Overdue Detection**: Identifies overdue unclosed intervals and delayed updates.
+- **Clock Skew Detection**: Flags future timestamps as anomalies.
+- **Deterministic Clocks**: Accepts explicit reference epoch timestamps for reproducible testability.
+- **Strict Domain Exceptions**: `assert_candle_freshness` raises `StaleDataError` instead of disguising stale data.
+
+### Freshness Usage Example
+
+```python
+from src import CandlestickClient, assert_candle_freshness, check_candle_freshness
+
+client = CandlestickClient()
+candles = client.get_candles("BTCUSDT", "1h", limit=10)
+
+# 1. Non-raising freshness assessment
+report = check_candle_freshness(candles[-1], max_age_seconds=120.0)
+if not report.is_fresh:
+    print(f"Data is stale: {report.reason}")
+
+# 2. Strict assertion raising StaleDataError if data exceeds freshness threshold
+assert_candle_freshness(candles, max_age_seconds=300.0)
 ```
 
 ---

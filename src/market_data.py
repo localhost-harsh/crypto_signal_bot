@@ -46,6 +46,10 @@ class ValidationError(MarketDataError):
     """Raised when symbols, payloads, or prices fail data validation."""
 
 
+class StaleDataError(MarketDataError):
+    """Raised when market data exceeds the permitted staleness threshold."""
+
+
 # ==============================================================================
 # Data Structures
 # ==============================================================================
@@ -202,6 +206,13 @@ class BinanceMarketDataClient:
         """
         self.config = config or load_config()
         self._session = session or requests.Session()
+        self._cache: Any = None
+
+    def clear_cache(self) -> None:
+        """Clear cached market data entries, if cache is present."""
+        if self._cache is not None:
+            self._cache.clear()
+
 
     def get_ticker_price(self, symbol: str) -> TickerPrice:
         """Fetch current spot price for a single trading pair.

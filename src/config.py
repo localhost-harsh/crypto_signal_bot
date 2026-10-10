@@ -33,6 +33,11 @@ class AppConfig:
             "BINANCE_PUBLIC_BASE_URL", "https://api.binance.com"
         ).strip().rstrip("/")
     )
+    binance_request_timeout_seconds: float = field(
+        default_factory=lambda: float(
+            os.getenv("BINANCE_REQUEST_TIMEOUT_SECONDS", "10.0")
+        )
+    )
     default_symbols: tuple[str, ...] = field(
         default_factory=lambda: tuple(
             sym.strip().upper()
@@ -62,6 +67,8 @@ class AppConfig:
             raise ValueError(
                 f"Invalid BINANCE_PUBLIC_BASE_URL: '{self.binance_public_base_url}'. Must be HTTP/HTTPS."
             )
+        if self.binance_request_timeout_seconds <= 0:
+            raise ValueError("BINANCE_REQUEST_TIMEOUT_SECONDS must be greater than zero.")
         if not self.default_symbols:
             raise ValueError("DEFAULT_SYMBOLS must contain at least one valid crypto symbol.")
         if self.initial_paper_balance <= 0:

@@ -14,6 +14,7 @@ def test_default_config_loads_safely():
     assert config.initial_paper_balance == 10000.0
     assert config.base_currency == "USDT"
     assert config.binance_public_base_url == "https://api.binance.com"
+    assert config.binance_request_timeout_seconds == 10.0
     assert "BTCUSDT" in config.default_symbols
     assert "ETHUSDT" in config.default_symbols
     assert config.default_interval == "1h"
@@ -23,6 +24,8 @@ def test_custom_environment_overrides(monkeypatch):
     """Verify that custom environment variables override defaults correctly."""
     monkeypatch.setenv("APP_ENV", "production-sim")
     monkeypatch.setenv("LOG_LEVEL", "DEBUG")
+    monkeypatch.setenv("BINANCE_PUBLIC_BASE_URL", "https://api1.binance.com")
+    monkeypatch.setenv("BINANCE_REQUEST_TIMEOUT_SECONDS", "5.5")
     monkeypatch.setenv("DEFAULT_SYMBOLS", "SOLUSDT,ADAUSDT")
     monkeypatch.setenv("INITIAL_PAPER_BALANCE", "50000.5")
     monkeypatch.setenv("DEFAULT_INTERVAL", "4h")
@@ -31,6 +34,8 @@ def test_custom_environment_overrides(monkeypatch):
 
     assert config.app_env == "production-sim"
     assert config.log_level == "DEBUG"
+    assert config.binance_public_base_url == "https://api1.binance.com"
+    assert config.binance_request_timeout_seconds == 5.5
     assert config.default_symbols == ("SOLUSDT", "ADAUSDT")
     assert config.initial_paper_balance == 50000.5
     assert config.default_interval == "4h"
@@ -68,6 +73,14 @@ def test_non_numeric_balance_raises_error(monkeypatch):
         load_config()
 
 
+def test_invalid_timeout_raises_error(monkeypatch):
+    """Ensure non-positive timeout fails validation."""
+    monkeypatch.setenv("BINANCE_REQUEST_TIMEOUT_SECONDS", "-5.0")
+
+    with pytest.raises(ValueError, match="BINANCE_REQUEST_TIMEOUT_SECONDS must be greater than zero"):
+        load_config()
+
+
 def test_env_example_matches_config_keys():
     """Verify that .env.example contains the expected configuration keys and no secrets."""
     env_example_path = ROOT_DIR / ".env.example"
@@ -79,6 +92,7 @@ def test_env_example_matches_config_keys():
         "APP_ENV",
         "LOG_LEVEL",
         "BINANCE_PUBLIC_BASE_URL",
+        "BINANCE_REQUEST_TIMEOUT_SECONDS",
         "DEFAULT_SYMBOLS",
         "DEFAULT_INTERVAL",
         "PAPER_TRADING_ENABLED",

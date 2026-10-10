@@ -17,16 +17,22 @@ A modular Python project focused on cryptocurrency market data analysis and pape
 
 ```text
 crypto_signal_bot/
-├── .env.example       # Template for local environment variables
-├── .gitignore          # Git exclusion rules (venv, cache, logs, secrets, db)
-├── README.md           # Project documentation and setup guide
-├── requirements.txt    # Minimal Python dependencies
+├── .github/
+│   └── workflows/
+│       └── tests.yml      # CI workflow running automated tests on main
+├── .env.example           # Template for local environment variables
+├── .gitignore             # Git exclusion rules (venv, cache, logs, secrets, db)
+├── pytest.ini             # Pytest configuration (testpaths, pythonpath, options)
+├── README.md              # Project documentation and setup guide
+├── requirements.txt       # Minimal Python dependencies
 ├── docs/
-│   └── BUG_LOG.md      # Bug tracker, root cause analyses, and regression tests
+│   └── BUG_LOG.md         # Bug tracker, root cause analyses, and regression tests
 ├── src/
-│   └── __init__.py     # Core application package
+│   ├── __init__.py        # Application package
+│   └── config.py          # Environment settings loader and safety validation
 └── tests/
-    └── __init__.py     # Automated test suite
+    ├── __init__.py        # Automated test suite package
+    └── test_config.py     # Configuration and safety guardrail tests
 ```
 
 ---
@@ -35,7 +41,7 @@ crypto_signal_bot/
 
 ### 1. Prerequisites
 
-- Python 3.10+ installed
+- Python 3.10+ (tested on Python 3.12 and 3.13)
 - Git installed
 
 ### 2. Set Up Virtual Environment
@@ -43,6 +49,11 @@ crypto_signal_bot/
 #### On Windows (PowerShell):
 ```powershell
 python -m venv .venv
+
+# If script execution is restricted in your PowerShell session:
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned
+
+# Activate the virtual environment:
 .\.venv\Scripts\Activate.ps1
 ```
 
@@ -54,9 +65,13 @@ source .venv/bin/activate
 
 ### 3. Install Dependencies
 
-Install the initial minimal dependencies:
-```bash
+Install the initial minimal dependencies into your virtual environment:
+```powershell
+# Inside activated virtual environment:
 pip install -r requirements.txt
+
+# Or directly using the virtual environment pip binary:
+.\.venv\Scripts\pip.exe install -r requirements.txt
 ```
 
 ### 4. Configure Environment Variables
@@ -74,9 +89,20 @@ Adjust the values in `.env` as needed. The default settings use public Binance e
 ### 5. Running Tests
 
 Run the test suite using `pytest`:
-```bash
+
+```powershell
+# Inside activated virtual environment:
 pytest
+
+# Or directly via the virtual environment binary:
+.\.venv\Scripts\pytest.exe
 ```
+
+---
+
+## Continuous Integration
+
+GitHub Actions workflow [`.github/workflows/tests.yml`](.github/workflows/tests.yml) automatically runs the test suite across supported Python versions (`3.12`, `3.13`) on every push and pull request targeting the `main` branch.
 
 ---
 

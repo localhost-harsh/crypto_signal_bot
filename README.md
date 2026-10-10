@@ -29,18 +29,22 @@ crypto_signal_bot/
 │   └── BUG_LOG.md             # Bug tracker, root cause analyses, and regression tests
 ├── src/
 │   ├── __init__.py            # Application package and public exports
+│   ├── analysis.py            # Market analysis engine and trend regime classification
 │   ├── cache.py               # In-memory market data cache with LRU eviction and TTL
 │   ├── candlestick.py         # Binance public spot OHLCV candlestick ingestion & validation
 │   ├── config.py              # Environment settings loader and safety validation
 │   ├── freshness.py           # Candlestick recency assessment and staleness detection
+│   ├── indicators.py          # Technical indicators (SMA, EMA, RSI, ATR, MACD)
 │   ├── market_data.py         # Binance public spot market data ingestion
 │   └── synchronization.py     # Multi-timeframe alignment without lookahead bias
 └── tests/
     ├── __init__.py            # Automated test suite package
+    ├── test_analysis.py       # Unit tests for market analysis engine & regime classification
     ├── test_cache.py          # Unit tests for in-memory cache and LRU eviction
     ├── test_candlestick.py    # Unit tests for candlestick ingestion and validation
     ├── test_config.py         # Configuration and safety guardrail tests
     ├── test_freshness.py      # Unit tests for data freshness and staleness detection
+    ├── test_indicators.py     # Unit tests for technical indicators calculations
     ├── test_market_data.py    # Mocked tests for Binance market data ingestion
     └── test_synchronization.py# Unit tests for multi-timeframe synchronization
 ```
@@ -269,6 +273,47 @@ if not report.is_fresh:
 
 # 2. Strict assertion raising StaleDataError if data exceeds freshness threshold
 assert_candle_freshness(candles, max_age_seconds=300.0)
+```
+
+---
+
+## Technical Indicators & Market Analysis (`src.indicators` & `src.analysis`)
+
+Milestone 6 introduces a pure Python, lookahead-free market analysis engine that calculates technical indicators directly from validated candlestick data:
+
+- **Mathematical Indicators**:
+  - **SMA (Simple Moving Average)**: Standard arithmetic moving average over configurable periods.
+  - **EMA (Exponential Moving Average)**: Multiplier $\alpha = \frac{2}{n+1}$, seeded by the initial period SMA.
+  - **RSI (Relative Strength Index)**: J. Welles Wilder Jr.'s original smoothed RSI with inclusive bounds strictly in $[0.0, 100.0]$. Flat prices yield neutral `50.0`.
+  - **ATR (Average True Range)**: Measures true price expansion using Wilder's smoothing: $\max(H-L, |H-C_{prev}|, |L-C_{prev}|)$.
+  - **MACD (Moving Average Convergence Divergence)**: Fast EMA (12), Slow EMA (26), Signal EMA (9), and Histogram ($MACD - Signal$).
+- **Strict 1:1 Index Alignment**: Output lists match the length of the input series with `None` padding across the warm-up period.
+- **Deterministic Market Analysis**:
+  - `MarketAnalyzer`: Aggregates indicators and computes an immutable `MarketAnalysisSnapshot`.
+  - **Trend Regime Classification**: Evaluates latest indicator metrics into `BULLISH`, `BEARISH`, or `NEUTRAL`.
+  - **Safety Boundaries**: Missing required history (< 50 bars) or zero volatility ($ATR == 0.0$) strictly classifies as `NEUTRAL`.
+- **Snapshot Immutability**: All nested indicator mappings are defensively copied into read-only `MappingProxyType` instances.
+
+### Market Analysis Usage Example
+
+```python
+from src import CandlestickClient, MarketAnalyzer
+
+client = CandlestickClient()
+candles = client.get_candles("BTCUSDT", "1h", limit=100)
+
+analyzer = MarketAnalyzer()
+snapshot = analyzer.analyze(candles)
+
+print(f"Symbol: {snapshot.symbol} | Timeframe: {snapshot.timeframe}")
+print(f"Latest Close: {snapshot.latest_close:.2f}")
+print(f"Trend Regime: {snapshot.trend_regime}")
+print(f"Summary: {snapshot.summary}")
+print(f"SMA 20: {snapshot.sma[20]:.2f} | SMA 50: {snapshot.sma[50]:.2f}")
+print(f"RSI 14: {snapshot.rsi:.1f}")
+if snapshot.macd:
+    print(f"MACD: {snapshot.macd.macd:.2f} | Signal: {snapshot.macd.signal:.2f} | Hist: {snapshot.macd.histogram:.2f}")
+print(f"ATR 14: {snapshot.atr:.2f}")
 ```
 
 ---

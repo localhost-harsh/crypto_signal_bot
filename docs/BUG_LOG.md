@@ -29,6 +29,8 @@ When reporting and resolving bugs, use the following standard structure:
 | `BUG-20261011-01` | 2026-10-11 | Single-element non-Candle series bypassed validation in `synchronize_timeframes` causing `AttributeError` | Medium | `Resolved` | `tests/test_synchronization.py::test_synchronize_single_element_invalid_object_raises_validation_error` |
 | `BUG-20261011-02` | 2026-10-11 | Fixed 30-day duration returned for variable calendar-month timeframe `1M` | Medium | `Resolved` | `tests/test_freshness.py::test_timeframe_to_milliseconds_monthly_raises_validation_error` |
 | `BUG-20261011-03` | 2026-10-11 | Unsupported "thread-safe" documentation claims in `src/cache.py` and `README.md` without concurrency locking | Low | `Resolved` | *Documentation corrected* |
+| `BUG-20261011-04` | 2026-10-11 | Hardcoded SMA periods (20, 50) in `MarketAnalyzer._classify_regime` caused custom `sma_periods` to always return `NEUTRAL` | High | `Resolved` | `tests/test_analysis.py::test_custom_sma_periods_classification` |
+| `BUG-20261011-05` | 2026-10-11 | Strict float inequalities in MACD vs Signal comparison allowed IEEE 754 precision noise (~1e-15) to dictate histogram sign | Medium | `Resolved` | `tests/test_analysis.py::test_regime_classification_near_zero_macd_histogram` |
 
 ---
 
@@ -71,6 +73,34 @@ When reporting and resolving bugs, use the following standard structure:
 - **Root Cause**: Architecture is single-threaded and synchronous; thread-safety is neither required nor implemented. The documentation over-claimed thread-safety.
 - **Fix Summary**: Corrected documentation in `src/cache.py` and `README.md` to accurately state that `MarketDataCache` is a single-threaded in-memory cache without claiming unsupported thread safety.
 - **Regression Test**: N/A (Documentation correction).
+
+---
+
+### `[BUG-20261011-04]` Hardcoded SMA Periods Break Custom `MarketAnalyzer` Configuration
+
+- **Status**: `Resolved`
+- **Severity**: `High`
+- **Reported Date**: 2026-10-11
+- **Resolved Date**: 2026-10-11
+- **Affected Component**: `src/analysis.py` (`MarketAnalyzer._classify_regime`, `MarketAnalyzer.__init__`)
+- **Description**: When `MarketAnalyzer` was initialized with custom `sma_periods` (such as `(10, 30)`), `_classify_regime` unconditionally queried `sma_values.get(20)` and `sma_values.get(50)`. Since keys `20` and `50` were not present in the calculated SMA dictionary, the function permanently returned `REGIME_NEUTRAL` ("Insufficient candle history"), ignoring the user's custom periods even with ample candle history.
+- **Root Cause**: Hardcoded dictionary keys `20` and `50` in `_classify_regime` coupled with lack of dynamic period derivation from `self.sma_periods`.
+- **Fix Summary**: Updated `MarketAnalyzer.__init__` to validate that `sma_periods` contains at least two distinct valid periods, dynamically assigning the shortest period as `fast_sma_period` and the longest as `slow_sma_period`. Updated `_classify_regime` to look up and evaluate against `self.fast_sma_period` and `self.slow_sma_period`, preserving default `(20, 50)` behavior while supporting arbitrary valid configurations.
+- **Regression Test**: `tests/test_analysis.py::test_custom_sma_periods_classification` and `test_market_analyzer_invalid_sma_periods_distinct_count`.
+
+---
+
+### `[BUG-20261011-05]` Floating-Point Noise Sensitivity in MACD vs Signal Comparison
+
+- **Status**: `Resolved`
+- **Severity**: `Medium`
+- **Reported Date**: 2026-10-11
+- **Resolved Date**: 2026-10-11
+- **Affected Component**: `src/analysis.py` (`MarketAnalyzer._classify_regime`)
+- **Description**: When price moved at a steady linear rate, the MACD line reached an asymptotic horizontal plateau where MACD and Signal are mathematically identical. Due to standard IEEE 754 float precision, `macd_val` (e.g. 14.0) and `signal_val` (e.g. 14.000000000000004) differed by sub-epsilon noise (-3.55e-15). Strict inequalities `macd_val > signal_val` or `macd_val < signal_val` allowed sub-epsilon noise to dictate the histogram's sign.
+- **Root Cause**: Comparison lacked relative floating-point equality tolerance for determining when the histogram is effectively zero.
+- **Fix Summary**: Added scale-invariant floating-point equality comparison `math.isclose(macd_val, signal_val, rel_tol=1e-9, abs_tol=1e-15)`. When the difference is within relative float precision tolerance, the histogram is treated as neutral (neither strictly bullish nor strictly bearish).
+- **Regression Test**: `tests/test_analysis.py::test_regime_classification_near_zero_macd_histogram`.
 
 ---
 

@@ -48,6 +48,9 @@ class AppConfig:
     default_interval: str = field(
         default_factory=lambda: os.getenv("DEFAULT_INTERVAL", "1h").strip()
     )
+    default_candle_limit: int = field(
+        default_factory=lambda: int(os.getenv("DEFAULT_CANDLE_LIMIT", "100"))
+    )
     paper_trading_enabled: bool = field(
         default_factory=lambda: os.getenv("PAPER_TRADING_ENABLED", "true")
         .strip()
@@ -71,6 +74,10 @@ class AppConfig:
             raise ValueError("BINANCE_REQUEST_TIMEOUT_SECONDS must be greater than zero.")
         if not self.default_symbols:
             raise ValueError("DEFAULT_SYMBOLS must contain at least one valid crypto symbol.")
+        if not self.default_interval:
+            raise ValueError("DEFAULT_INTERVAL must not be empty.")
+        if not (1 <= self.default_candle_limit <= 1000):
+            raise ValueError("DEFAULT_CANDLE_LIMIT must be between 1 and 1000.")
         if self.initial_paper_balance <= 0:
             raise ValueError("INITIAL_PAPER_BALANCE must be greater than zero.")
         if not self.paper_trading_enabled:

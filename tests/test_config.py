@@ -18,6 +18,7 @@ def test_default_config_loads_safely():
     assert "BTCUSDT" in config.default_symbols
     assert "ETHUSDT" in config.default_symbols
     assert config.default_interval == "1h"
+    assert config.default_candle_limit == 100
 
 
 def test_custom_environment_overrides(monkeypatch):
@@ -29,6 +30,7 @@ def test_custom_environment_overrides(monkeypatch):
     monkeypatch.setenv("DEFAULT_SYMBOLS", "SOLUSDT,ADAUSDT")
     monkeypatch.setenv("INITIAL_PAPER_BALANCE", "50000.5")
     monkeypatch.setenv("DEFAULT_INTERVAL", "4h")
+    monkeypatch.setenv("DEFAULT_CANDLE_LIMIT", "250")
 
     config = load_config()
 
@@ -39,6 +41,7 @@ def test_custom_environment_overrides(monkeypatch):
     assert config.default_symbols == ("SOLUSDT", "ADAUSDT")
     assert config.initial_paper_balance == 50000.5
     assert config.default_interval == "4h"
+    assert config.default_candle_limit == 250
 
 
 def test_safety_guardrail_prevents_disabling_paper_trading(monkeypatch):
@@ -81,6 +84,15 @@ def test_invalid_timeout_raises_error(monkeypatch):
         load_config()
 
 
+@pytest.mark.parametrize("invalid_limit", ["0", "-10", "1001", "5000"])
+def test_invalid_candle_limit_raises_error(monkeypatch, invalid_limit):
+    """Ensure out-of-range candle limits fail validation."""
+    monkeypatch.setenv("DEFAULT_CANDLE_LIMIT", invalid_limit)
+
+    with pytest.raises(ValueError, match="DEFAULT_CANDLE_LIMIT must be between 1 and 1000"):
+        load_config()
+
+
 def test_env_example_matches_config_keys():
     """Verify that .env.example contains the expected configuration keys and no secrets."""
     env_example_path = ROOT_DIR / ".env.example"
@@ -95,6 +107,7 @@ def test_env_example_matches_config_keys():
         "BINANCE_REQUEST_TIMEOUT_SECONDS",
         "DEFAULT_SYMBOLS",
         "DEFAULT_INTERVAL",
+        "DEFAULT_CANDLE_LIMIT",
         "PAPER_TRADING_ENABLED",
         "INITIAL_PAPER_BALANCE",
         "BASE_CURRENCY",

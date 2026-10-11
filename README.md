@@ -37,6 +37,8 @@ crypto_signal_bot/
 │   ├── freshness.py           # Candlestick recency assessment and staleness detection
 │   ├── indicators.py          # Technical indicators (SMA, EMA, RSI, ATR, MACD)
 │   ├── market_data.py         # Binance public spot market data ingestion
+│   ├── scanner.py             # Market scanner, configuration, and alert deduplication
+│   ├── scanner_runner.py      # Continuous scanner runner and terminal interface
 │   ├── signals.py             # Deterministic signal generation engine (BUY, SELL, HOLD)
 │   └── synchronization.py     # Multi-timeframe alignment without lookahead bias
 └── tests/
@@ -49,6 +51,8 @@ crypto_signal_bot/
     ├── test_freshness.py      # Unit tests for data freshness and staleness detection
     ├── test_indicators.py     # Unit tests for technical indicators calculations
     ├── test_market_data.py    # Mocked tests for Binance market data ingestion
+    ├── test_scanner.py        # Unit and integration tests for market scanner & deduplication
+    ├── test_scanner_runner.py # Unit and integration tests for scanner runner & terminal interface
     ├── test_signals.py        # Unit and integration tests for signal engine & lookahead protection
     └── test_synchronization.py# Unit tests for multi-timeframe synchronization
 ```
@@ -470,6 +474,133 @@ print(f"Estimated Slippage Cost: ${result.total_slippage_cost:.2f}")
 - **No Future Performance Guarantee**: Historical backtesting results reflect hypothetical performance over past market data and do not guarantee future returns.
 - **Simplified Simulation Model**: Simulates spot market execution at next-bar open prices; it does not model intra-bar order book depth, market impact for large order quantities, exchange outage risks, or variable network latency.
 - **No Real Trading Execution**: This module is strictly analytical and paper-trading focused. Real exchange orders, credentials, and live execution remain permanently out of scope.
+
+---
+
+## Continuous Market Scanner & Terminal Interface
+
+The `src.scanner` and `src.scanner_runner` modules provide automated market surveillance across configured cryptocurrency pairs using public Binance Spot market data, generating deterministic alerts in the terminal without live trading or private exchange credentials.
+
+### Key Capabilities & Architecture
+
+- **Public Data Only**: Fetches closed historical candles from Binance's public REST API (`GET /api/v3/klines`) using `CandlestickClient`. No private API keys, secrets, or account credentials are used or supported.
+- **Signal-Only Scope**: Analyzes closed candles using `SignalEngine` (SMA, EMA, RSI, MACD, ATR) to produce deterministic `BUY`, `SELL`, or `HOLD` recommendations. Does not place orders, mutate balances, or execute trades.
+- **Alert Deduplication (`AlertDeduplicator`)**:
+  - Uses composite alert deduplication keys: `(symbol, timeframe, candle_close_time, signal)`.
+  - Emits an alert at most once per closed candle bar. If subsequent scan iterations observe the same closed candle bar with the same signal, duplicate notifications are suppressed.
+  - Bounded FIFO cache capacity (`max_history`, default 1000 items) prevents unbounded memory growth while preserving recent history.
+- **Configurable Signal Filtering**:
+  - By default, alerts on actionable signals: `BUY` and `SELL`.
+  - Routine `HOLD` signals are suppressed by default to prevent terminal noise, but can be enabled via `--include-hold`.
+- **Default Watchlist Alignment**:
+  - Reuses `AppConfig.default_symbols` (`BTCUSDT`, `ETHUSDT`) as the default watchlist, eliminating duplicate hardcoded symbol sets. Custom pairs can be supplied via CLI or configuration.
+- **Graceful Lifecycle & Shutdown**:
+  - Runs indefinitely or for a finite number of iterations (`--iterations N`).
+  - Supports clean interruption via `Ctrl+C` (`KeyboardInterrupt`), exiting cleanly without partial or orphaned work.
+  - Responsive stop-event synchronization (`stop_event.wait`) wakes the runner immediately when shutdown is signaled from another thread.
+  - Sleeps strictly between iterations; never sleeps after the final iteration.
+  - Transient network or exchange errors (`MarketDataError`) are logged as warnings and followed by standard polling backoff, preventing tight retry loops.
+
+### Terminal Alert Format
+
+When an actionable signal is detected on a closed candle, the scanner renders a clean, educational notification block in the terminal:
+
+```text
+================================================================
+  CRYPTO SIGNAL ALERT: [BUY] BTCUSDT (5m)
+----------------------------------------------------------------
+  Symbol:             BTCUSDT
+  Timeframe:          5m
+  Signal:             BUY
+  Latest Close:       68,000.50
+  Trend Regime:       BULLISH
+  Candle Close (UTC): 2023-11-14 22:18:19 UTC
+  Alert ID:           BTCUSDT:5m:1700000299999:BUY
+  Rationale:          Bullish RSI momentum and trend alignment.
+  Indicators:
+    - fast_sma: 67,500.00
+    - macd: 15.25
+    - macd_signal: 10.00
+    - rsi: 62.50
+    - slow_sma: 67,000.00
+================================================================
+```
+
+- **UTC Timestamps**: Candle close timestamps are converted to explicit UTC representation (`YYYY-MM-DD HH:MM:SS UTC`), eliminating local timezone ambiguity.
+- **Objective Metrics**: Displays raw indicator values, trend regime, and mathematical rationale without speculative hype or profit guarantees.
+
+### Command Line Interface (CLI)
+
+The continuous scanner can be launched directly via the CLI:
+
+```powershell
+# Continuous scanning with default settings (BTCUSDT, ETHUSDT on 5m, poll interval 30s):
+.\.venv\Scripts\python.exe -m src.scanner_runner
+
+# Run exactly one scan pass across custom trading pairs:
+.\.venv\Scripts\python.exe -m src.scanner_runner --symbols "BTCUSDT,ETHUSDT,SOLUSDT" --timeframe 15m --iterations 1
+
+# Continuous scan with custom poll interval and including routine HOLD signals:
+.\.venv\Scripts\python.exe -m src.scanner_runner --poll-interval 15.0 --include-hold
+```
+
+#### CLI Options
+
+| Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--symbols` | `str` | `AppConfig.default_symbols` | Comma-separated trading pairs (e.g., `'BTCUSDT,ETHUSDT'`). |
+| `--timeframe` | `str` | `'5m'` | Candlestick interval timeframe (e.g., `'1m'`, `'5m'`, `'15m'`, `'1h'`). |
+| `--candle-limit` | `int` | `AppConfig.default_candle_limit` | Historical candle bars to fetch per symbol (1 to 1000). |
+| `--poll-interval`| `float`| `30.0` | Sleep interval in seconds between scan iterations. |
+| `--iterations` | `int` | `None` (indefinite) | Maximum scan iterations to execute. Stops automatically upon completion. |
+| `--include-hold` | `flag` | `False` | Include routine `HOLD` signals in terminal output. |
+
+#### CLI Validation & Error Handling
+Invalid arguments (e.g., `--iterations 0`, `--poll-interval -5.0`, malformed symbols) produce concise error messages on `stderr` and exit with status code `1` without verbose stack traces.
+
+### Python API Usage
+
+```python
+from src import (
+    AppConfig,
+    CandlestickClient,
+    MarketScanner,
+    ScannerConfig,
+    ScannerRunner,
+    SignalEngine,
+    create_scanner_config_from_app_config,
+    create_scanner_runner,
+    run_scanner,
+)
+
+# 1. Single scan pass using MarketScanner directly
+config = ScannerConfig(
+    symbols=("BTCUSDT", "ETHUSDT"),
+    timeframe="5m",
+    candle_limit=100,
+    alert_on_signals=("BUY", "SELL"),
+)
+scanner = MarketScanner(
+    config=config,
+    candlestick_client=CandlestickClient(),
+    signal_engine=SignalEngine(),
+)
+alerts = scanner.scan_once()
+for alert in alerts:
+    print(f"[{alert.signal}] {alert.symbol}: Close={alert.latest_close} at {alert.candle_close_time}")
+
+# 2. Continuous scanning with ScannerRunner
+runner = create_scanner_runner(config=config, poll_interval_seconds=15.0)
+completed = runner.run(max_iterations=3)
+print(f"Completed {completed} scan iterations.")
+```
+
+### Safety & Limitations
+
+- **Signal-Only & Educational**: Signals are informational and analytical. They do not constitute financial advice.
+- **No Order Placement**: This project does not execute orders or interface with trading accounts.
+- **No Telegram Notifications**: External messaging integrations (e.g., Telegram, Discord, email) are currently out of scope.
+- **No Private Exchange Keys**: Operates exclusively via public REST endpoints.
 
 ---
 

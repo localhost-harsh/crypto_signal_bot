@@ -76,6 +76,19 @@ from src.backtest import (
     BacktestResult,
     HypotheticalTrade,
 )
+from src.scanner import (
+    AlertDeduplicator,
+    MarketScanner,
+    ScannerAlert,
+    ScannerConfig,
+)
+from src.scanner_runner import (
+    ScannerRunner,
+    create_scanner_config_from_app_config,
+    create_scanner_runner,
+    format_alert,
+    run_scanner,
+)
 
 __all__ = [
     "AppConfig",
@@ -135,4 +148,13 @@ __all__ = [
     "HypotheticalTrade",
     "BacktestResult",
     "BacktestEngine",
+    "ScannerConfig",
+    "ScannerAlert",
+    "AlertDeduplicator",
+    "MarketScanner",
+    "ScannerRunner",
+    "format_alert",
+    "create_scanner_config_from_app_config",
+    "create_scanner_runner",
+    "run_scanner",
 ]

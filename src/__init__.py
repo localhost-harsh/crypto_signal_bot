@@ -62,6 +62,14 @@ from src.analysis import (
     MarketAnalysisSnapshot,
     MarketAnalyzer,
 )
+from src.signals import (
+    SIGNAL_BUY,
+    SIGNAL_HOLD,
+    SIGNAL_SELL,
+    SUPPORTED_SIGNALS,
+    SignalEngine,
+    TradingSignal,
+)
 
 __all__ = [
     "AppConfig",
@@ -111,5 +119,11 @@ __all__ = [
     "REGIME_BULLISH",
     "REGIME_BEARISH",
     "REGIME_NEUTRAL",
+    "SIGNAL_BUY",
+    "SIGNAL_SELL",
+    "SIGNAL_HOLD",
+    "SUPPORTED_SIGNALS",
+    "TradingSignal",
+    "SignalEngine",
 ]
 

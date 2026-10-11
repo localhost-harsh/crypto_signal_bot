@@ -9,7 +9,7 @@ A modular Python project focused on cryptocurrency market data analysis and pape
 - **Paper-Trading Only**: This project is strictly designed for **paper-trading simulation and market analysis**. No real capital, private account credentials, or live order executions are supported.
 - **Zero Secrets in Code or Version Control**: Never commit API keys, bot tokens, passwords, or private environment variables.
 - **Public Market Data Only**: Market data ingestion relies strictly on public endpoints (e.g., Binance public market data) that do not require private exchange keys.
-- **Phase-Gated Development**: Trading strategies and signal generation logic are not included in this phase; the current focus is foundation, configuration, and data pipelines.
+- **Phase-Gated Development**: Milestone 7 introduces deterministic signal recommendations (`BUY`, `SELL`, `HOLD`), but simulated order execution, balance mutations, and position sizing are strictly deferred to Milestone 8. Live exchange trading is permanently prohibited.
 
 ---
 
@@ -36,6 +36,7 @@ crypto_signal_bot/
 │   ├── freshness.py           # Candlestick recency assessment and staleness detection
 │   ├── indicators.py          # Technical indicators (SMA, EMA, RSI, ATR, MACD)
 │   ├── market_data.py         # Binance public spot market data ingestion
+│   ├── signals.py             # Deterministic signal generation engine (BUY, SELL, HOLD)
 │   └── synchronization.py     # Multi-timeframe alignment without lookahead bias
 └── tests/
     ├── __init__.py            # Automated test suite package
@@ -46,6 +47,7 @@ crypto_signal_bot/
     ├── test_freshness.py      # Unit tests for data freshness and staleness detection
     ├── test_indicators.py     # Unit tests for technical indicators calculations
     ├── test_market_data.py    # Mocked tests for Binance market data ingestion
+    ├── test_signals.py        # Unit and integration tests for signal engine & lookahead protection
     └── test_synchronization.py# Unit tests for multi-timeframe synchronization
 ```
 
@@ -314,6 +316,57 @@ print(f"RSI 14: {snapshot.rsi:.1f}")
 if snapshot.macd:
     print(f"MACD: {snapshot.macd.macd:.2f} | Signal: {snapshot.macd.signal:.2f} | Hist: {snapshot.macd.histogram:.2f}")
 print(f"ATR 14: {snapshot.atr:.2f}")
+```
+
+---
+
+## Signal Generation Engine (`src.signals`)
+
+Milestone 7 introduces a deterministic, testable, and strictly signal-only **Signal Generation Engine** (`SignalEngine`) that consumes validated market data and analysis snapshots to generate immutable trading recommendations (`BUY`, `SELL`, `HOLD`) with full rationales and indicator metadata:
+
+- **Strict Signal-Only Scope**:
+  - Produces directional signals (`BUY`, `SELL`, `HOLD`) only.
+  - No order execution, no account balance mutations, no position sizing, and no execution-enabling flags.
+- **Public API Methods**:
+  - `generate_signal(candles, *, reference_time_ms=None)`: Evaluates a series of `Candle` objects and generates a signal for the latest closed bar.
+  - `evaluate_snapshot(snapshot, latest_candle, *, reference_time_ms=None)`: Evaluates a precomputed `MarketAnalysisSnapshot` against its corresponding closed `Candle`.
+- **Configurable RSI Thresholds**:
+  - Defaults: `rsi_overbought=70.0`, `rsi_oversold=30.0`.
+  - Strictly validates the invariant: $0.0 < rsi\_oversold < 50.0 < rsi\_overbought < 100.0$.
+- **Strict Decision Precedence**:
+  1. **Structural Validation & Completeness**: Validates indicator types and ranges; any `None` indicator (warm-up in progress) safely returns `HOLD`.
+  2. **ATR Volatility Precedence**: Zero or near-zero volatility ($ATR \le 10^{-12}$) forces `HOLD`.
+  3. **MACD Precision Tolerance**: Floating-point near-zero noise ($|MACD - Signal| \le \text{tolerance}$) forces `HOLD`.
+  4. **Regime Precedence**: `NEUTRAL` trend regime forces `HOLD`.
+  5. **Directional Rules**:
+     - **BUY**: Bullish regime, $latest\_close > slow\_sma$, $fast\_sma > slow\_sma$, $MACD > Signal$, and $50.0 < RSI \le rsi\_overbought$.
+     - **SELL**: Bearish regime, $latest\_close < slow\_sma$, $fast\_sma < slow\_sma$, $MACD < Signal$, and $rsi\_oversold \le RSI < 50.0$.
+     - **Overbought / Oversold**: RSI exceeding configured boundaries produces `HOLD` with boundary-specific rationales.
+     - **Neutral Midpoint**: $RSI == 50.0$ produces `HOLD`.
+     - **Deterministic Fallbacks**: Failed confirmation criteria produce `HOLD` with descriptive rationales.
+- **Safeguards & Lookahead Protection**:
+  - Enforces closed-candle checks (`latest_candle.is_closed is True`).
+  - Strict consistency check between snapshot and candle (symbol, timeframe, timestamp, close price).
+  - Enforces freshness validation without bypass; supports deterministic `reference_time_ms` injection for test reproducibility.
+  - Verified causal historical prefix independence: future candles cannot alter signals computed at historical bar $T$.
+
+### Signal Generation Usage Example
+
+```python
+from src import CandlestickClient, SignalEngine
+
+client = CandlestickClient()
+candles = client.get_candles("BTCUSDT", "1h", limit=100)
+
+engine = SignalEngine(rsi_overbought=70.0, rsi_oversold=30.0)
+signal = engine.generate_signal(candles)
+
+print(f"Symbol: {signal.symbol} | Timeframe: {signal.timeframe}")
+print(f"Signal: {signal.signal}")
+print(f"Rationale: {signal.rationale}")
+print(f"Close: {signal.indicators['latest_close']}")
+print(f"RSI: {signal.indicators['rsi']}")
+print(f"MACD Histogram: {signal.indicators['macd_histogram']}")
 ```
 
 ---

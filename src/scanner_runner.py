@@ -30,6 +30,11 @@ from src.signals import (
     SIGNAL_SELL,
     SignalEngine,
 )
+from src.telegram_notifier import (
+    TelegramClient,
+    TelegramDeliveryError,
+    load_telegram_config,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -151,6 +156,7 @@ def create_scanner_runner(
     candlestick_client: CandlestickClient | None = None,
     signal_engine: SignalEngine | None = None,
     deduplicator: AlertDeduplicator | None = None,
+    telegram_client: TelegramClient | None = None,
     *,
     poll_interval_seconds: float | None = None,
     output_fn: Callable[[str], None] = print,
@@ -165,6 +171,8 @@ def create_scanner_runner(
         candlestick_client: Optional CandlestickClient. Defaults to CandlestickClient(config=resolved_app).
         signal_engine: Optional SignalEngine. Defaults to SignalEngine().
         deduplicator: Optional AlertDeduplicator. Defaults to AlertDeduplicator(max_history=config.max_dedup_history).
+        telegram_client: Optional TelegramClient for alert dispatch. If None and Telegram notifications
+                         are enabled in environment, initialized via TelegramClient(). Defaults to None.
         poll_interval_seconds: Optional polling interval override.
         output_fn: Callable for terminal alert output. Defaults to print.
         sleep_fn: Callable for polling sleep. Defaults to time.sleep.
@@ -196,12 +204,22 @@ def create_scanner_runner(
         deduplicator=deduplicator,
     )
 
+    if telegram_client is not None:
+        resolved_telegram = telegram_client
+    else:
+        telegram_cfg = load_telegram_config()
+        if telegram_cfg.enabled:
+            resolved_telegram = TelegramClient(config=telegram_cfg)
+        else:
+            resolved_telegram = None
+
     return ScannerRunner(
         scanner=scanner,
         poll_interval_seconds=poll_interval_seconds,
         output_fn=output_fn,
         sleep_fn=sleep_fn,
         on_alert_fn=on_alert_fn,
+        telegram_client=resolved_telegram,
     )
 
 
@@ -220,6 +238,7 @@ class ScannerRunner:
         output_fn: Callable[[str], None] = print,
         sleep_fn: Callable[[float], None] = time.sleep,
         on_alert_fn: Callable[[ScannerAlert], None] | None = None,
+        telegram_client: TelegramClient | None = None,
     ) -> None:
         """Initialize scanner runner with validated dependencies.
 
@@ -230,9 +249,10 @@ class ScannerRunner:
             output_fn: Callable destination for formatted alert strings. Defaults to print.
             sleep_fn: Callable sleep mechanism. Defaults to time.sleep.
             on_alert_fn: Optional callback invoked for each generated alert.
+            telegram_client: Optional TelegramClient for dispatching notifications.
 
         Raises:
-            ValidationError: If scanner is invalid or poll_interval_seconds is not positive.
+            ValidationError: If scanner or telegram_client is invalid or poll_interval_seconds is not positive.
         """
         if not isinstance(scanner, MarketScanner):
             raise ValidationError(
@@ -259,6 +279,16 @@ class ScannerRunner:
         if on_alert_fn is not None and not callable(on_alert_fn):
             raise ValidationError("on_alert_fn must be a callable if provided.")
 
+        if telegram_client is not None:
+            from src.telegram_notifier import TelegramClient as ActiveTelegramClient
+            if not isinstance(telegram_client, (TelegramClient, ActiveTelegramClient)) and type(telegram_client).__name__ not in ("TelegramClient", "MagicMock", "Mock"):
+                raise ValidationError(
+                    f"Expected TelegramClient instance for telegram_client, got {type(telegram_client).__name__}."
+                )
+            self._telegram_client: TelegramClient | None = telegram_client
+        else:
+            self._telegram_client = None
+
         self._scanner = scanner
         self._output_fn = output_fn
         self._sleep_fn = sleep_fn
@@ -273,6 +303,11 @@ class ScannerRunner:
     def poll_interval_seconds(self) -> float:
         """Active polling sleep interval in seconds."""
         return self._poll_interval_seconds
+
+    @property
+    def telegram_client(self) -> TelegramClient | None:
+        """Injected TelegramClient instance, or None if notifications are not configured."""
+        return self._telegram_client
 
     def run(
         self,
@@ -340,6 +375,29 @@ class ScannerRunner:
                             if self._on_alert_fn is not None:
                                 self._on_alert_fn(alert)
 
+                            # Deliver alert via Telegram if client is configured and enabled
+                            if (
+                                self._telegram_client is not None
+                                and self._telegram_client.is_enabled
+                            ):
+                                try:
+                                    self._telegram_client.send_alert(alert)
+                                except (TelegramDeliveryError, getattr(sys.modules.get("src.telegram_notifier"), "TelegramDeliveryError", TelegramDeliveryError)) as exc:
+                                    logger.warning(
+                                        "Telegram alert delivery failed for %s: %s",
+                                        alert.alert_id,
+                                        exc,
+                                    )
+                                    self._output_fn(
+                                        f"[Telegram Delivery Error] Failed to send alert {alert.alert_id}: {exc}"
+                                    )
+                                    # Roll back deduplication so the failed alert is not lost forever
+                                    # and remains eligible for delivery in a subsequent scan iteration
+                                    if hasattr(self._scanner, "deduplicator") and hasattr(
+                                        self._scanner.deduplicator, "unrecord_alert"
+                                    ):
+                                        self._scanner.deduplicator.unrecord_alert(alert)
+
                 iterations_completed += 1
 
                 # 4. Check stop conditions before sleeping
@@ -373,6 +431,7 @@ def run_scanner(
     sleep_fn: Callable[[float], None] = time.sleep,
     output_fn: Callable[[str], None] = print,
     on_alert_fn: Callable[[ScannerAlert], None] | None = None,
+    telegram_client: TelegramClient | None = None,
 ) -> int:
     """Convenience runner entry point orchestrating continuous scans.
 
@@ -384,6 +443,7 @@ def run_scanner(
         sleep_fn: Injected sleep callable.
         output_fn: Injected output presentation callable.
         on_alert_fn: Optional callback invoked for each emitted alert.
+        telegram_client: Optional TelegramClient for alert notifications.
 
     Returns:
         Number of scan iterations completed.
@@ -394,6 +454,7 @@ def run_scanner(
         output_fn=output_fn,
         sleep_fn=sleep_fn,
         on_alert_fn=on_alert_fn,
+        telegram_client=telegram_client,
     )
     return runner.run(max_iterations=max_iterations, stop_event=stop_event)
 

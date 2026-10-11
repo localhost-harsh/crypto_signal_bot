@@ -46,6 +46,14 @@ from src.signals import (
     SignalEngine,
     TradingSignal,
 )
+from src.telegram_notifier import (
+    TelegramClient,
+    TelegramConfig,
+    TelegramDeliveryError,
+    TelegramNetworkError,
+    TelegramServerError,
+)
+
 
 
 # ==============================================================================
@@ -690,3 +698,316 @@ def test_main_cli_invalid_symbols_exits_with_code_1(capsys: pytest.CaptureFixtur
     assert exit_code == 1
     captured = capsys.readouterr()
     assert "Error: symbols cannot be empty" in captured.err
+
+
+# ==============================================================================
+# 11. Scanner-to-Telegram Integration Tests (Milestone 10 Step 3)
+# ==============================================================================
+
+def test_telegram_integration_disabled_by_default() -> None:
+    """Verify Telegram integration is disabled by default in create_scanner_runner."""
+    runner = create_scanner_runner()
+    # When TELEGRAM_ENABLED is not in environment, telegram_client is None
+    assert runner.telegram_client is None
+
+
+def test_telegram_integration_disabled_client_not_invoked() -> None:
+    """Verify disabled TelegramClient is not invoked when alerts are produced."""
+    mock_client = MagicMock(spec=TelegramClient)
+    mock_client.is_enabled = False
+
+    alert = make_sample_alert()
+    scanner = MockScanner(responses=[[alert]])
+    output_lines: list[str] = []
+
+    runner = ScannerRunner(
+        scanner=scanner,
+        telegram_client=mock_client,
+        output_fn=output_lines.append,
+    )
+
+    completed = runner.run(max_iterations=1)
+    assert completed == 1
+    mock_client.send_alert.assert_not_called()
+    assert any("CRYPTO SIGNAL ALERT: [BUY] BTCUSDT" in line for line in output_lines)
+
+
+def test_telegram_integration_none_client_does_not_fail() -> None:
+    """Verify telegram_client=None runs normally with zero errors."""
+    alert = make_sample_alert()
+    scanner = MockScanner(responses=[[alert]])
+    output_lines: list[str] = []
+
+    runner = ScannerRunner(
+        scanner=scanner,
+        telegram_client=None,
+        output_fn=output_lines.append,
+    )
+
+    completed = runner.run(max_iterations=1)
+    assert completed == 1
+    assert any("CRYPTO SIGNAL ALERT" in line for line in output_lines)
+
+
+def test_telegram_integration_enabled_client_sends_alert() -> None:
+    """Verify enabled TelegramClient receives and dispatches eligible alerts."""
+    mock_client = MagicMock(spec=TelegramClient)
+    mock_client.is_enabled = True
+    mock_client.send_alert.return_value = {"ok": True, "result": {"message_id": 999}}
+
+    alert = make_sample_alert(symbol="BTCUSDT", signal=SIGNAL_BUY)
+    scanner = MockScanner(responses=[[alert]])
+    output_lines: list[str] = []
+
+    runner = ScannerRunner(
+        scanner=scanner,
+        telegram_client=mock_client,
+        output_fn=output_lines.append,
+    )
+
+    completed = runner.run(max_iterations=1)
+    assert completed == 1
+    mock_client.send_alert.assert_called_once_with(alert)
+    assert any("CRYPTO SIGNAL ALERT: [BUY] BTCUSDT" in line for line in output_lines)
+
+
+def test_telegram_integration_empty_scan_sends_nothing() -> None:
+    """Verify empty scan iteration produces no Telegram calls."""
+    mock_client = MagicMock(spec=TelegramClient)
+    mock_client.is_enabled = True
+
+    scanner = MockScanner(responses=[[]])
+    runner = ScannerRunner(
+        scanner=scanner,
+        telegram_client=mock_client,
+    )
+
+    completed = runner.run(max_iterations=1)
+    assert completed == 1
+    mock_client.send_alert.assert_not_called()
+
+
+def test_telegram_integration_deduplicated_alert_not_sent_twice() -> None:
+    """Verify duplicate alerts on subsequent iterations are not re-sent to Telegram."""
+    mock_client = MagicMock(spec=TelegramClient)
+    mock_client.is_enabled = True
+
+    alert = make_sample_alert()
+    # Iteration 1 returns alert; iteration 2 returns empty (deduplicated)
+    scanner = MockScanner(responses=[[alert], []])
+
+    runner = ScannerRunner(
+        scanner=scanner,
+        telegram_client=mock_client,
+    )
+
+    completed = runner.run(max_iterations=2)
+    assert completed == 2
+    # Only sent once across both iterations
+    assert mock_client.send_alert.call_count == 1
+
+
+def test_telegram_integration_client_injection_without_credentials() -> None:
+    """Verify client injection works in create_scanner_runner without environment variables."""
+    mock_client = MagicMock(spec=TelegramClient)
+    mock_client.is_enabled = True
+
+    runner = create_scanner_runner(telegram_client=mock_client)
+    assert runner.telegram_client is mock_client
+
+
+def test_telegram_integration_delivery_failure_is_observable() -> None:
+    """Verify TelegramDeliveryError is reported to terminal and logged, without crashing runner."""
+    mock_client = MagicMock(spec=TelegramClient)
+    mock_client.is_enabled = True
+    mock_client.send_alert.side_effect = TelegramNetworkError("Request timed out connecting to Telegram")
+
+    alert = make_sample_alert()
+    scanner = MockScanner(responses=[[alert]])
+    output_lines: list[str] = []
+
+    runner = ScannerRunner(
+        scanner=scanner,
+        telegram_client=mock_client,
+        output_fn=output_lines.append,
+    )
+
+    # Runner should complete iteration 1 cleanly without raising
+    completed = runner.run(max_iterations=1)
+    assert completed == 1
+    # Failure is observable in output_fn
+    error_outputs = [line for line in output_lines if "[Telegram Delivery Error]" in line]
+    assert len(error_outputs) == 1
+    assert "Request timed out" in error_outputs[0]
+    assert alert.alert_id in error_outputs[0]
+
+
+def test_telegram_integration_delivery_failure_rolls_back_deduplication() -> None:
+    """Verify delivery failure unrecords alert, enabling retry on subsequent scan without infinite loop."""
+    mock_client = MagicMock(spec=TelegramClient)
+    mock_client.is_enabled = True
+
+    alert = make_sample_alert()
+
+    # MockScanner: iteration 1 fails delivery, iteration 2 succeeds
+    scanner = MockScanner(responses=[[alert], [alert]])
+
+    # Record the alert in scanner deduplicator (simulating what MarketScanner does)
+    scanner.deduplicator.record_alert(alert)
+    assert scanner.deduplicator.is_recorded_alert(alert) is True
+
+    # Iteration 1: Telegram raises delivery error
+    mock_client.send_alert.side_effect = TelegramServerError("502 Bad Gateway")
+
+    output_lines: list[str] = []
+    runner = ScannerRunner(
+        scanner=scanner,
+        telegram_client=mock_client,
+        output_fn=output_lines.append,
+    )
+
+    # Run iteration 1
+    completed_1 = runner.run(max_iterations=1)
+    assert completed_1 == 1
+    assert mock_client.send_alert.call_count == 1
+
+    # Verify deduplication was rolled back!
+    assert scanner.deduplicator.is_recorded_alert(alert) is False
+
+    # Iteration 2: Telegram is restored and succeeds
+    mock_client.send_alert.side_effect = None
+    mock_client.send_alert.return_value = {"ok": True}
+    # Simulate scanner re-recording on iteration 2
+    scanner.deduplicator.record_alert(alert)
+
+    completed_2 = runner.run(max_iterations=1)
+    assert completed_2 == 1
+    assert mock_client.send_alert.call_count == 2
+
+    # Now deduplication remains intact after successful delivery
+    assert scanner.deduplicator.is_recorded_alert(alert) is True
+
+
+def test_telegram_integration_invalid_telegram_client_type_rejected() -> None:
+    """Verify ScannerRunner rejects non-TelegramClient objects."""
+    scanner = MockScanner()
+    with pytest.raises(ValidationError, match="Expected TelegramClient instance"):
+        ScannerRunner(scanner=scanner, telegram_client="not-a-client")  # type: ignore[arg-type]
+
+
+def test_run_scanner_passes_telegram_client() -> None:
+    """Verify convenience run_scanner entry point wires telegram_client cleanly."""
+    mock_client = MagicMock(spec=TelegramClient)
+    mock_client.is_enabled = True
+
+    alert = make_sample_alert()
+    scanner = MockScanner(responses=[[alert]])
+
+    completed = run_scanner(
+        scanner=scanner,
+        max_iterations=1,
+        telegram_client=mock_client,
+    )
+    assert completed == 1
+    mock_client.send_alert.assert_called_once_with(alert)
+
+
+# ==============================================================================
+# Telegram Delivery Reliability & Retry Integration Tests (Step 4)
+# ==============================================================================
+
+def test_scanner_runner_with_real_client_and_retry_policy_transient_recovery() -> None:
+    """Verify ScannerRunner with TelegramClient and retry policy recovers from transient failure."""
+    import requests
+    from src.telegram_notifier import TelegramRetryConfig, TelegramRetryPolicy
+
+    alert = make_sample_alert()
+    scanner = MockScanner(responses=[[alert]])
+    scanner.deduplicator.record_alert(alert)
+
+    # Injected session that fails on attempt 1 with Timeout, then succeeds on attempt 2
+    mock_session = MagicMock(spec=requests.Session)
+    mock_resp = requests.Response()
+    mock_resp.status_code = 200
+    mock_resp._content = b'{"ok": true, "result": {"message_id": 123}}'
+    mock_resp.headers["content-type"] = "application/json"
+    mock_session.post.side_effect = [
+        requests.exceptions.Timeout("Read timed out"),
+        mock_resp,
+    ]
+
+    delays: list[float] = []
+    retry_policy = TelegramRetryPolicy(
+        config=TelegramRetryConfig(max_attempts=3, base_delay_seconds=1.0),
+        sleep_fn=delays.append,
+    )
+    client = TelegramClient(
+        config=TelegramConfig(enabled=True, bot_token="fake-token", chat_id="12345"),
+        session=mock_session,
+        retry_policy=retry_policy,
+    )
+
+    output_lines: list[str] = []
+    runner = ScannerRunner(
+        scanner=scanner,
+        telegram_client=client,
+        output_fn=output_lines.append,
+    )
+
+    completed = runner.run(max_iterations=1)
+    assert completed == 1
+    # Client retried and succeeded: exactly 2 posts, 1 sleep
+    assert mock_session.post.call_count == 2
+    assert delays == [1.0]
+    # Alert remains deduplicated (NOT rolled back because it succeeded)
+    assert scanner.deduplicator.is_recorded_alert(alert) is True
+    # No delivery error in output
+    assert not any("[Telegram Delivery Error]" in line for line in output_lines)
+
+
+def test_scanner_runner_with_real_client_and_retry_policy_exhaustion_rollback() -> None:
+    """Verify ScannerRunner rolls back deduplication after retry attempts are completely exhausted."""
+    import requests
+    from src.telegram_notifier import TelegramRetryConfig, TelegramRetryPolicy
+
+    alert = make_sample_alert()
+    scanner = MockScanner(responses=[[alert]])
+    scanner.deduplicator.record_alert(alert)
+
+    # Injected session that continuously fails with 503
+    mock_session = MagicMock(spec=requests.Session)
+    mock_resp_503 = requests.Response()
+    mock_resp_503.status_code = 503
+    mock_resp_503._content = b'{"ok": false, "error_code": 503, "description": "Service Unavailable"}'
+    mock_resp_503.headers["content-type"] = "application/json"
+    mock_session.post.return_value = mock_resp_503
+
+    delays: list[float] = []
+    retry_policy = TelegramRetryPolicy(
+        config=TelegramRetryConfig(max_attempts=3, base_delay_seconds=1.0),
+        sleep_fn=delays.append,
+    )
+    client = TelegramClient(
+        config=TelegramConfig(enabled=True, bot_token="fake-token", chat_id="12345"),
+        session=mock_session,
+        retry_policy=retry_policy,
+    )
+
+    output_lines: list[str] = []
+    runner = ScannerRunner(
+        scanner=scanner,
+        telegram_client=client,
+        output_fn=output_lines.append,
+    )
+
+    completed = runner.run(max_iterations=1)
+    assert completed == 1
+    # Exactly 3 post attempts, 2 sleeps
+    assert mock_session.post.call_count == 3
+    assert delays == [1.0, 2.0]
+    # Final failure observed in runner output
+    delivery_errors = [line for line in output_lines if "[Telegram Delivery Error]" in line]
+    assert len(delivery_errors) == 1
+    assert "Service Unavailable" in delivery_errors[0]
+    # Alert was rolled back after final exhaustion!
+    assert scanner.deduplicator.is_recorded_alert(alert) is False

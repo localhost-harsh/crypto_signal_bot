@@ -40,7 +40,8 @@ crypto_signal_bot/
 │   ├── scanner.py             # Market scanner, configuration, and alert deduplication
 │   ├── scanner_runner.py      # Continuous scanner runner and terminal interface
 │   ├── signals.py             # Deterministic signal generation engine (BUY, SELL, HOLD)
-│   └── synchronization.py     # Multi-timeframe alignment without lookahead bias
+│   ├── synchronization.py     # Multi-timeframe alignment without lookahead bias
+│   └── telegram_notifier.py   # Telegram notification configuration, formatting, and delivery client
 └── tests/
     ├── __init__.py            # Automated test suite package
     ├── test_analysis.py       # Unit tests for market analysis engine & regime classification
@@ -54,7 +55,8 @@ crypto_signal_bot/
     ├── test_scanner.py        # Unit and integration tests for market scanner & deduplication
     ├── test_scanner_runner.py # Unit and integration tests for scanner runner & terminal interface
     ├── test_signals.py        # Unit and integration tests for signal engine & lookahead protection
-    └── test_synchronization.py# Unit tests for multi-timeframe synchronization
+    ├── test_synchronization.py# Unit tests for multi-timeframe synchronization
+    └── test_telegram_notifier.py # Unit tests for Telegram configuration, alert formatting, and delivery client
 ```
 
 ---
@@ -599,8 +601,83 @@ print(f"Completed {completed} scan iterations.")
 
 - **Signal-Only & Educational**: Signals are informational and analytical. They do not constitute financial advice.
 - **No Order Placement**: This project does not execute orders or interface with trading accounts.
-- **No Telegram Notifications**: External messaging integrations (e.g., Telegram, Discord, email) are currently out of scope.
+- **Telegram Delivery Scope**: Milestone 10 Steps 1–4 establish configuration, message formatting, delivery client, scanner integration, and delivery reliability with bounded retries and exponential backoff. Real Telegram delivery has not been verified (tested exclusively with mocks and fake transport).
 - **No Private Exchange Keys**: Operates exclusively via public REST endpoints.
+
+---
+
+## Telegram Notifications
+
+Milestone 10 introduces optional Telegram notifications for cryptocurrency market scanner alerts, developed in phased, independently verified steps:
+
+### Milestone 10 Roadmap & Phase Status
+
+1. **Step 1: Configuration & Message Formatting (Completed)**:
+   - Immutable `TelegramConfig` (disabled by default, strict credential validation when enabled).
+   - Environment-variable loader (`load_telegram_config`) with boolean normalization.
+   - Safe plain-text message formatting (`format_telegram_alert`) respecting the 4096-character limit.
+2. **Step 2: API Delivery Client (Completed — Tested with Mocks Only)**:
+   - Synchronous `TelegramClient` sending plain-text alerts via Telegram's Bot API (`POST /bot<TOKEN>/sendMessage`).
+   - Plain-text requirement strictly enforced (`parse_mode` omitted entirely).
+   - Injectable HTTP transport (`requests.Session`) for 100% mocked, isolated testing with zero network access.
+   - Strict token masking: bot tokens and token URLs are never logged, printed, or exposed in exception messages or tracebacks (`from None`, regex sanitization).
+   - Automatic HTTP redirects disabled (`allow_redirects=False`) to prevent token leakage across endpoints.
+   - Comprehensive error handling: 400 Bad Request, 401/403 Auth failures, 429 Rate Limits (with `retry_after`), 5xx Server errors, network timeouts, and invalid/non-JSON responses.
+   - Safe no-op behavior when notifications are disabled (returns `None` without invoking transport).
+3. **Step 3: Continuous Scanner Integration (Completed — Tested with Mocks Only)**:
+   - Synchronous integration of `TelegramClient` into `ScannerRunner`.
+   - Notifications are strictly opt-in and disabled by default. When disabled, the scanner continues running with zero Telegram calls.
+   - When enabled, eligible alerts emitted on closed candles are formatted and dispatched to Telegram.
+   - Delivery failures (`TelegramDeliveryError`) are safely logged as warnings and displayed on the terminal interface without crashing the runner loop.
+   - **Deduplication Resilience**: Upon delivery failure, the alert key is rolled back from `AlertDeduplicator` (`unrecord_alert`), ensuring the alert remains eligible for delivery in a subsequent scan cycle without entering an automatic in-process retry loop.
+   - When delivery succeeds, deduplication remains active to prevent duplicate notifications for the same candle evaluation.
+   - **Note**: Real Telegram delivery has not been tested; all integration tests execute against mocked clients and responses.
+4. **Step 4: Delivery Reliability, Retry Policy & Rate Limiting (Completed — Tested with Mocks Only)**:
+   - Bounded exponential backoff policy (`TelegramRetryPolicy`) wrapping Telegram delivery attempts.
+   - Handles transient network timeouts (`TelegramNetworkError`), server errors (`TelegramServerError`), and rate limits (`TelegramRateLimitError`).
+   - Telegram HTTP 429 flood-control compliance honoring server-supplied `retry_after` parameters.
+   - Refuses retry without waiting if server `retry_after` exceeds configured allowed budget, preventing server instruction violations.
+   - Deduplication rollback occurs strictly after retry attempts are completely exhausted, preserving internal retry integrity.
+
+### Key Capabilities & Architecture
+
+- **Disabled by Default**: Telegram notifications are strictly opt-in and disabled by default. If disabled, missing credentials do not block the application or scanner.
+- **Environment-Variable Driven Configuration**:
+  - `TELEGRAM_ENABLED`: Boolean string (`true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`). Defaults to `false`.
+  - `TELEGRAM_BOT_TOKEN`: Secret Telegram bot token string. Sourced strictly from environment variables.
+  - `TELEGRAM_CHAT_ID`: Destination Telegram chat ID or channel ID string.
+  - `TELEGRAM_TIMEOUT_SECONDS`: Optional HTTP timeout override (default: `10.0`s).
+  - `TELEGRAM_MAX_ATTEMPTS`: Maximum delivery attempts including initial attempt (default: `3`).
+  - `TELEGRAM_BASE_DELAY_SECONDS`: Base backoff delay in seconds (default: `1.0`s).
+  - `TELEGRAM_MAX_DELAY_SECONDS`: Maximum backoff delay cap (default: `8.0`s).
+  - `TELEGRAM_MAX_RETRY_AFTER_SECONDS`: Maximum permitted HTTP 429 wait time (default: `60.0`s).
+- **Delivery Reliability & Retry Architecture (`TelegramRetryPolicy`)**:
+  - **Ownership**: `TelegramRetryPolicy` is the single owner of retry logic, wrapping `TelegramClient` delivery operations.
+  - **Retryable vs Non-Retryable Classification**:
+    - *Retryable*: `TelegramNetworkError` (connection drop, timeout), `TelegramServerError` (HTTP 5xx), `TelegramRateLimitError` (HTTP 429 when `retry_after <= max_retry_after_seconds`).
+    - *Non-Retryable*: `TelegramAuthError` (HTTP 401/403), `TelegramAPIError` (HTTP 400, malformed response, client error), `TelegramConfigurationError`, `ValidationError`, and unexpected programmer exceptions. Non-retryable errors abort immediately on attempt 1 without sleeping.
+  - **Exponential Backoff Formula**:
+    $$\text{delay} = \min(\text{base\_delay\_seconds} \times 2^{\text{retry\_index}}, \text{max\_delay\_seconds})$$
+    - Default progression: Attempt 1 failure $\to$ 1.0s, Attempt 2 failure $\to$ 2.0s, capped at 8.0s.
+    - Zero sleep before initial attempt; zero sleep after final attempt.
+    - Clamped exponentiation prevents numeric overflow.
+  - **HTTP 429 Rate Limiting Policy**:
+    - When Telegram returns HTTP 429 with valid `parameters.retry_after`: that exact duration is preferred over normal exponential backoff as long as it is $\le \text{max\_retry\_after\_seconds}$ (default 60s).
+    - If `retry_after` exceeds `max_retry_after_seconds`, delivery stops immediately without retrying early, raising `TelegramRateLimitError`. The bot never violates Telegram's instruction by retrying before the requested wait time.
+    - Absent, negative, or malformed `retry_after` values safely fall back to bounded exponential backoff.
+  - **Deduplication Interaction & Delivery Guarantees**:
+    - **No Exactly-Once Delivery**: Telegram's `sendMessage` API does not provide a general client-supplied idempotency token. If a network timeout occurs after Telegram accepts the message but before the client receives the response, retrying may produce duplicate messages.
+    - Internal retry attempts preserve the exact formatted message text and alert ID.
+    - `ScannerRunner` receives the final delivery outcome. If all retries are exhausted, the runner logs a warning and rolls back deduplication (`unrecord_alert`), allowing the alert to be evaluated on a future scan cycle without in-process infinite retry loops. Deduplication is not rolled back during intermediate retries.
+  - **Synchronous Execution**: Telegram delivery is synchronous and in-process retries may briefly delay subsequent market scan iterations up to the bounded backoff ceiling.
+  - **Zero Secrets in Code or Logs**:
+    - Credentials must never be committed to version control.
+    - The bot token is masked (`'[REDACTED]'`) in `repr(config)`, `repr(client)`, and omitted from all validation error messages, network errors, and exception representations.
+    - Retry logs record safe metadata only: attempt count, delay, exception class, and alert ID.
+  - **Mock Testing Isolation**:
+    - All automated delivery and retry tests use mocked `requests.Session` transport and injected sleeper callables. No test contacts `api.telegram.org` or waits for real backoff time.
+
+
 
 ---
 

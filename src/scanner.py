@@ -405,6 +405,41 @@ class AlertDeduplicator:
         """Clear all recorded deduplication keys from memory."""
         self._seen.clear()
 
+    def unrecord(self, symbol: str, timeframe: str, candle_close_time: int) -> bool:
+        """Remove a candle evaluation key from the deduplication registry.
+
+        Used when downstream alert delivery fails, ensuring the alert remains
+        eligible for delivery in a subsequent scan iteration without losing it.
+
+        Args:
+            symbol: Trading pair ticker symbol.
+            timeframe: Candle interval timeframe.
+            candle_close_time: Exact close timestamp in epoch milliseconds.
+
+        Returns:
+            True if the key was present and removed; False if not found.
+        """
+        key = self._normalize_key(symbol, timeframe, candle_close_time)
+        if key in self._seen:
+            del self._seen[key]
+            return True
+        return False
+
+    def unrecord_alert(self, alert: ScannerAlert) -> bool:
+        """Convenience method to unrecord the composite key of a ScannerAlert instance.
+
+        Args:
+            alert: Validated ScannerAlert instance.
+
+        Returns:
+            True if the alert's candle key was present and removed; False if not found.
+        """
+        if not isinstance(alert, ScannerAlert):
+            raise ValidationError(
+                f"Expected ScannerAlert instance, got {type(alert).__name__}."
+            )
+        return self.unrecord(alert.symbol, alert.timeframe, alert.candle_close_time)
+
 
 # ==============================================================================
 # Market Scanner Core Engine

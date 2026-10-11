@@ -502,6 +502,46 @@ def test_deduplicator_query_helpers() -> None:
         dedup.is_recorded_alert("invalid")  # type: ignore[arg-type]
 
 
+def test_deduplicator_unrecord_and_unrecord_alert() -> None:
+    """Verify unrecord and unrecord_alert remove candle keys from the registry."""
+    dedup = AlertDeduplicator()
+    alert = ScannerAlert(
+        symbol="BTCUSDT",
+        timeframe="5m",
+        candle_close_time=1_700_000_000_000,
+        signal=SIGNAL_BUY,
+        rationale="Test",
+        trend_regime="BULLISH",
+        latest_close=100.0,
+        indicators={"rsi": 50.0},
+        generated_at=1_700_000_001_000,
+    )
+
+    # 1. Recording alert
+    assert dedup.record_alert(alert) is True
+    assert dedup.is_recorded_alert(alert) is True
+    assert dedup.size == 1
+
+    # 2. Unrecording alert
+    assert dedup.unrecord_alert(alert) is True
+    assert dedup.is_recorded_alert(alert) is False
+    assert dedup.size == 0
+
+    # 3. Unrecording an absent key returns False
+    assert dedup.unrecord_alert(alert) is False
+    assert dedup.unrecord("BTCUSDT", "5m", 1_700_000_000_000) is False
+
+    # 4. Direct unrecord by key
+    dedup.record("ETHUSDT", "15m", 1_700_000_100_000)
+    assert dedup.is_recorded("ETHUSDT", "15m", 1_700_000_100_000) is True
+    assert dedup.unrecord("ethusdt", "15m", 1_700_000_100_000) is True  # normalizes symbol
+    assert dedup.is_recorded("ETHUSDT", "15m", 1_700_000_100_000) is False
+
+    # 5. Type checking on unrecord_alert
+    with pytest.raises(ValidationError, match="Expected ScannerAlert instance"):
+        dedup.unrecord_alert("not_an_alert")  # type: ignore[arg-type]
+
+
 # ==============================================================================
 # Helper Factories and Test Doubles for MarketScanner
 # ==============================================================================

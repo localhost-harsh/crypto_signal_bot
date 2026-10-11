@@ -70,6 +70,12 @@ from src.signals import (
     SignalEngine,
     TradingSignal,
 )
+from src.backtest import (
+    BacktestConfig,
+    BacktestEngine,
+    BacktestResult,
+    HypotheticalTrade,
+)
 
 __all__ = [
     "AppConfig",
@@ -125,5 +131,8 @@ __all__ = [
     "SUPPORTED_SIGNALS",
     "TradingSignal",
     "SignalEngine",
+    "BacktestConfig",
+    "HypotheticalTrade",
+    "BacktestResult",
+    "BacktestEngine",
 ]
-

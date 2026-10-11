@@ -30,6 +30,7 @@ crypto_signal_bot/
 ├── src/
 │   ├── __init__.py            # Application package and public exports
 │   ├── analysis.py            # Market analysis engine and trend regime classification
+│   ├── backtest.py            # Historical backtesting engine for spot long-only portfolios
 │   ├── cache.py               # In-memory market data cache with LRU eviction and TTL
 │   ├── candlestick.py         # Binance public spot OHLCV candlestick ingestion & validation
 │   ├── config.py              # Environment settings loader and safety validation
@@ -41,6 +42,7 @@ crypto_signal_bot/
 └── tests/
     ├── __init__.py            # Automated test suite package
     ├── test_analysis.py       # Unit tests for market analysis engine & regime classification
+    ├── test_backtest.py       # Unit and integration tests for backtesting engine
     ├── test_cache.py          # Unit tests for in-memory cache and LRU eviction
     ├── test_candlestick.py    # Unit tests for candlestick ingestion and validation
     ├── test_config.py         # Configuration and safety guardrail tests
@@ -368,6 +370,106 @@ print(f"Close: {signal.indicators['latest_close']}")
 print(f"RSI: {signal.indicators['rsi']}")
 print(f"MACD Histogram: {signal.indicators['macd_histogram']}")
 ```
+
+---
+
+## Historical Backtesting Engine (`src.backtest`)
+
+Milestone 8 introduces an offline, deterministic, in-memory **Historical Backtesting Engine** (`BacktestEngine`) that simulates trading performance by evaluating historical candlesticks against recommendations from `SignalEngine` for a spot long-only portfolio.
+
+### Core Architecture & Assumptions
+
+- **Offline & In-Memory**: Operates entirely without network requests, exchange credentials, or private API keys. Works directly on caller-supplied sequences of closed historical candles.
+- **Spot Long-Only Rules**:
+  - Supports a single hypothetical position at a time (Flat or Long).
+  - `CASH + BUY`: Enters a long position at the next candle's open price.
+  - `LONG + SELL`: Exits the long position at the next candle's open price.
+  - `LONG + BUY`: Continues holding; pyramiding is strictly prohibited.
+  - `CASH + SELL`: Does nothing; short selling is strictly prohibited.
+  - `HOLD`: Continues holding current position or cash state.
+  - Terminal open positions are liquidated at the final candle's close price with exit reason `END_OF_DATASET`.
+- **Anti-Lookahead Signal Timing & Execution**:
+  - Signals are generated at the close of candle $T$ using strictly the historical prefix `candles[:T+1]`.
+  - Signal execution occurs strictly at the **open of candle $T+1$** (`candle[T+1].open_price`).
+  - The signal generated on the terminal candle ($N-1$) is recorded in signal counts but never executed because no subsequent candle exists.
+- **Warmup Behavior**:
+  - Minimum history is derived dynamically from `signal_engine.min_required_history` (default: 50 candles).
+  - Candle series shorter than the warmup threshold raise `ValidationError`.
+  - When $N == \text{warmup\_bars}$, exactly 1 signal is evaluated, 0 trades execute, and the benchmark return is reported as `None` (unavailable).
+- **Execution Frictions & Cash Allocation**:
+  - **Adverse Slippage**:
+    - Entry fill: $P_{\text{entry}} = \text{open} \times (1 + \text{slippage\_rate})$
+    - Exit fill: $P_{\text{exit}} = \text{open} \times (1 - \text{slippage\_rate})$
+  - **Fixed Cash Allocation**:
+    - $\text{allocation\_amount} = \text{available\_cash} \times \text{trade\_allocation}$
+    - $\text{quantity} = \frac{\text{allocation\_amount}}{P_{\text{entry}} \times (1 + \text{fee\_rate})}$
+    - Outlay never exceeds available cash; cash is strictly non-negative.
+  - **Accounting Equations**:
+    - $\text{Gross PnL} = \text{quantity} \times (P_{\text{exit}} - P_{\text{entry}})$ (uses slippage-adjusted fills, excludes fees).
+    - $\text{Net PnL} = \text{Gross PnL} - \text{entry\_fee} - \text{exit\_fee}$.
+    - $\text{Trade Return \%} = \frac{\text{Net PnL}}{\text{entry\_outlay}} \times 100.0$.
+    - Informational slippage cost is tracked separately without being deducted a second time.
+- **Mark-to-Market Drawdown**:
+  - Evaluated at every candle close using net liquidation value: $\text{Equity}_t = \text{Cash}_t + \text{quantity} \times \text{close}_t \times (1 - \text{slippage\_rate}) \times (1 - \text{fee\_rate})$.
+  - Maximum drawdown is calculated peak-to-trough from the initial capital and subsequent equity highs, capturing intermediate unrealized losses during open trades.
+- **Buy-and-Hold Benchmark**:
+  - When $N > \text{warmup\_bars}$, the benchmark starts at `candles[warmup_bars].open_price` (timestamp `candles[warmup_bars].open_time`) and ends at `candles[-1].close_price` (timestamp `candles[-1].close_time`), aligning perfectly with the strategy's first possible execution.
+  - When $N == \text{warmup\_bars}$, no execution candle exists, and benchmark metrics are returned as `None`.
+
+### Configuration Options (`BacktestConfig`)
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `initial_capital` | `float` | `10000.0` | Initial portfolio cash balance (must be finite and $> 0$). |
+| `fee_rate` | `float` | `0.001` | Proportional exchange fee per fill (0.1% default, must be $\ge 0$). |
+| `slippage_rate` | `float` | `0.0005` | Proportional adverse execution slippage (0.05% default, must be $\ge 0$). |
+| `trade_allocation` | `float` | `1.0` | Fraction of available cash allocated per trade entry ($0.0 < \alpha \le 1.0$). |
+
+### Backtesting Usage Example
+
+```python
+from src import BacktestConfig, BacktestEngine, CandlestickClient, SignalEngine
+
+# 1. Fetch historical candles using public REST API
+client = CandlestickClient()
+candles = client.get_candles("BTCUSDT", "1h", limit=200)
+
+# 2. Configure backtest and signal engine
+config = BacktestConfig(
+    initial_capital=10_000.0,
+    fee_rate=0.001,        # 0.1% taker fee
+    slippage_rate=0.0005,   # 0.05% slippage
+    trade_allocation=1.0,   # Allocate 100% of available cash
+)
+engine = BacktestEngine(signal_engine=SignalEngine(), config=config)
+
+# 3. Run deterministic backtest
+result = engine.run(candles)
+
+# 4. Inspect performance metrics
+print(f"Symbol: {result.symbol} | Timeframe: {result.timeframe}")
+print(f"Evaluated Bars: {result.evaluated_bars} (Warmup: {result.warmup_bars})")
+print(f"Signals - BUY: {result.buy_signals}, SELL: {result.sell_signals}, HOLD: {result.hold_signals}")
+print(f"Completed Trades: {result.total_completed_trades} (Wins: {result.winning_trades}, Losses: {result.losing_trades})")
+if result.win_rate is not None:
+    print(f"Win Rate: {result.win_rate:.2f}%")
+if result.profit_factor is not None:
+    print(f"Profit Factor: {result.profit_factor:.2f}")
+print(f"Initial Capital: ${result.initial_capital:,.2f}")
+print(f"Final Capital: ${result.final_capital:,.2f}")
+print(f"Total Net PnL: ${result.total_net_pnl:,.2f} ({result.total_return_pct:+.2f}%)")
+print(f"Max Drawdown: {result.max_drawdown_pct:.2f}%")
+if result.benchmark_return_pct is not None:
+    print(f"Buy-and-Hold Benchmark: {result.benchmark_return_pct:+.2f}%")
+print(f"Total Fees Paid: ${result.total_fees:.2f}")
+print(f"Estimated Slippage Cost: ${result.total_slippage_cost:.2f}")
+```
+
+### Risk Disclaimer & Limitations
+
+- **No Future Performance Guarantee**: Historical backtesting results reflect hypothetical performance over past market data and do not guarantee future returns.
+- **Simplified Simulation Model**: Simulates spot market execution at next-bar open prices; it does not model intra-bar order book depth, market impact for large order quantities, exchange outage risks, or variable network latency.
+- **No Real Trading Execution**: This module is strictly analytical and paper-trading focused. Real exchange orders, credentials, and live execution remain permanently out of scope.
 
 ---
 

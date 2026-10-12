@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Sequence
 
+from src.analysis import MarketAnalyzer
 from src.candlestick import Candle
 from src.indicators import validate_candle_series
 from src.market_data import ValidationError
@@ -313,11 +314,22 @@ class BacktestEngine:
         else:
             self.config = BacktestConfig()
 
-    def run(self, candles: Sequence[Candle]) -> BacktestResult:
+    def run(
+        self,
+        candles: Sequence[Candle],
+        *,
+        precomputed_signals: Sequence[TradingSignal] | None = None,
+        use_fast_path: bool = True,
+    ) -> BacktestResult:
         """Execute historical backtest on the provided sequence of candles.
 
         Args:
             candles: Chronological sequence of validated closed Candle instances.
+            precomputed_signals: Optional precomputed sequence of TradingSignal instances
+                matching len(candles). If provided, signals are indexed directly in O(1).
+            use_fast_path: If True and standard SignalEngine/MarketAnalyzer are used,
+                calculates signals once across candles in O(N) rather than re-evaluating
+                prefixes in O(N^2).
 
         Returns:
             Immutable BacktestResult with detailed trade records and metrics.
@@ -359,6 +371,21 @@ class BacktestEngine:
 
         start_time = candles[0].open_time
         end_time = candles[-1].close_time
+
+        # Determine whether to use vectorized fast-path signals
+        signals_series: Sequence[TradingSignal] | None = None
+        if precomputed_signals is not None:
+            if len(precomputed_signals) != total_bars:
+                raise ValidationError(
+                    f"precomputed_signals length ({len(precomputed_signals)}) must match total_bars ({total_bars})."
+                )
+            signals_series = precomputed_signals
+        elif (
+            use_fast_path
+            and type(self.signal_engine) is SignalEngine
+            and type(self.signal_engine.analyzer) is MarketAnalyzer
+        ):
+            signals_series = self.signal_engine.generate_signals_series(candles)
 
         # Portfolio simulation state
         available_cash = self.config.initial_capital
@@ -461,11 +488,14 @@ class BacktestEngine:
                 # CASH + SELL / CASH + HOLD / LONG + HOLD: Do nothing
                 pending_signal = None
 
-            # 2. Evaluate signal at close of bar k using strictly historical prefix
-            prefix = candles[: k + 1]
-            signal_obj = self.signal_engine.generate_signal(
-                prefix, reference_time_ms=candles[k].close_time
-            )
+            # 2. Evaluate signal at close of bar k
+            if signals_series is not None:
+                signal_obj = signals_series[k]
+            else:
+                prefix = candles[: k + 1]
+                signal_obj = self.signal_engine.generate_signal(
+                    prefix, reference_time_ms=candles[k].close_time
+                )
             signal_counts[signal_obj.signal] = signal_counts.get(signal_obj.signal, 0) + 1
             pending_signal = signal_obj.signal
 
@@ -602,3 +632,10 @@ class BacktestEngine:
             trades=tuple(completed_trades),
             equity_curve=tuple(equity_curve),
         )
+
+    def run_reference(self, candles: Sequence[Candle]) -> BacktestResult:
+        """Execute historical backtest using reference prefix slicing (O(N^2)).
+
+        Provided for validation, equivalence testing, and benchmark comparisons.
+        """
+        return self.run(candles, use_fast_path=False)

@@ -213,6 +213,51 @@ class SignalEngine:
         snapshot = self.analyzer.analyze(candles)
         return self.evaluate_snapshot(snapshot, latest_candle, reference_time_ms=reference_time_ms)
 
+    def generate_signals_series(
+        self,
+        candles: Sequence[Candle],
+        *,
+        snapshots: Sequence[MarketAnalysisSnapshot] | None = None,
+    ) -> tuple[TradingSignal, ...]:
+        """Analyze a candlestick series and generate trading signals for every bar in O(N) time.
+
+        Args:
+            candles: Chronological sequence of validated Candle instances.
+            snapshots: Optional precomputed sequence of MarketAnalysisSnapshot instances
+                matching candles. If None, snapshots will be computed via self.analyzer.analyze_series.
+
+        Returns:
+            Tuple of immutable TradingSignal instances matching len(candles).
+
+        Raises:
+            ValidationError: On empty or invalid candle series, or length mismatch.
+        """
+        if not candles:
+            raise ValidationError("Candle sequence cannot be empty for signal generation.")
+
+        for i, c in enumerate(candles):
+            if not isinstance(c, Candle):
+                raise ValidationError(
+                    f"Item at index {i} must be a Candle instance, got {type(c).__name__}."
+                )
+
+        if snapshots is None:
+            computed_snapshots = self.analyzer.analyze_series(candles)
+        else:
+            if len(snapshots) != len(candles):
+                raise ValidationError(
+                    f"Snapshots length ({len(snapshots)}) must match candles length ({len(candles)})."
+                )
+            computed_snapshots = snapshots
+
+        signals: list[TradingSignal] = []
+        for c, snap in zip(candles, computed_snapshots, strict=True):
+            signals.append(
+                self.evaluate_snapshot(snap, c, reference_time_ms=c.close_time)
+            )
+
+        return tuple(signals)
+
     def evaluate_snapshot(
         self,
         snapshot: MarketAnalysisSnapshot,

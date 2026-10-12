@@ -177,6 +177,82 @@ class MarketAnalyzer:
             summary=summary,
         )
 
+    def analyze_series(self, candles: Sequence[Candle]) -> tuple[MarketAnalysisSnapshot, ...]:
+        """Compute technical indicators and classify market trend regimes across an entire candle series.
+
+        Computes indicators in O(N) time over the full sequence, producing a snapshot for each bar k
+        that is mathematically identical to calling analyze(candles[: k + 1]).
+
+        Args:
+            candles: Chronological sequence of validated Candle instances.
+
+        Returns:
+            Tuple of immutable MarketAnalysisSnapshot instances matching len(candles).
+
+        Raises:
+            ValidationError: If candles is empty, contains non-Candle items, or fails validation.
+        """
+        if not candles:
+            raise ValidationError("Candle sequence cannot be empty for market analysis.")
+
+        validate_candle_series(candles)
+
+        total_len = len(candles)
+
+        # Calculate all indicator series once over the full candle sequence
+        sma_series: dict[int, list[float | None]] = {
+            p: calculate_sma(candles, period=p) for p in self.sma_periods
+        }
+        ema_series: dict[int, list[float | None]] = {
+            p: calculate_ema(candles, period=p) for p in self.ema_periods
+        }
+        rsi_series: list[float | None] = calculate_rsi(candles, period=self.rsi_period)
+        macd_series: list[MACDValue] = calculate_macd(
+            candles,
+            fast_period=self.macd_fast,
+            slow_period=self.macd_slow,
+            signal_period=self.macd_signal,
+        )
+        atr_series: list[float | None] = calculate_atr(candles, period=self.atr_period)
+
+        snapshots: list[MarketAnalysisSnapshot] = []
+        for k in range(total_len):
+            c = candles[k]
+            latest_close = c.close_price
+
+            k_sma = {p: sma_series[p][k] for p in self.sma_periods}
+            k_ema = {p: ema_series[p][k] for p in self.ema_periods}
+            k_rsi = rsi_series[k]
+            k_macd = macd_series[k] if macd_series else None
+            k_atr = atr_series[k]
+
+            trend_regime, summary = self._classify_regime(
+                latest_close=latest_close,
+                sma_values=k_sma,
+                ema_values=k_ema,
+                latest_rsi=k_rsi,
+                latest_macd=k_macd,
+                latest_atr=k_atr,
+            )
+
+            snapshots.append(
+                MarketAnalysisSnapshot(
+                    symbol=c.symbol,
+                    timeframe=c.timeframe,
+                    timestamp=c.close_time,
+                    latest_close=latest_close,
+                    sma=MappingProxyType(k_sma),
+                    ema=MappingProxyType(k_ema),
+                    rsi=k_rsi,
+                    macd=k_macd,
+                    atr=k_atr,
+                    trend_regime=trend_regime,
+                    summary=summary,
+                )
+            )
+
+        return tuple(snapshots)
+
     def _classify_regime(
         self,
         latest_close: float,

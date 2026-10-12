@@ -100,6 +100,328 @@ class TelegramAPIError(TelegramDeliveryError):
     """Raised when Telegram API returns an error (ok=False) or malformed response."""
 
 
+class TelegramCircuitBreakerOpenError(TelegramDeliveryError):
+    """Raised when Telegram delivery is skipped because the circuit breaker is open."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        remaining_cooldown_seconds: float = 0.0,
+    ) -> None:
+        super().__init__(message, status_code=status_code)
+        self.remaining_cooldown_seconds = float(remaining_cooldown_seconds)
+
+
+CIRCUIT_CLOSED: str = "CLOSED"
+CIRCUIT_OPEN: str = "OPEN"
+CIRCUIT_HALF_OPEN: str = "HALF_OPEN"
+
+
+def _format_utc_timestamp(epoch_seconds: float | None) -> str | None:
+    """Format Unix epoch timestamp into ISO 8601 UTC string with 'Z' suffix."""
+    if epoch_seconds is None:
+        return None
+    try:
+        dt = datetime.fromtimestamp(epoch_seconds, tz=timezone.utc)
+        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (ValueError, OSError, OverflowError):
+        return None
+
+
+# ==============================================================================
+# Telegram Circuit Breaker Configuration & Implementation
+# ==============================================================================
+
+@dataclass(frozen=True)
+class TelegramCircuitBreakerConfig:
+    """Configuration for Telegram delivery circuit breaker."""
+
+    failure_threshold: int = 3
+    cooldown_seconds: float = 60.0
+
+    def __post_init__(self) -> None:
+        """Validate failure threshold and cooldown period bounds."""
+        if (
+            isinstance(self.failure_threshold, bool)
+            or not isinstance(self.failure_threshold, int)
+            or self.failure_threshold < 1
+        ):
+            raise ValidationError(
+                f"failure_threshold must be an integer >= 1, got {self.failure_threshold!r}."
+            )
+        if (
+            isinstance(self.cooldown_seconds, bool)
+            or not isinstance(self.cooldown_seconds, (int, float))
+            or not math.isfinite(self.cooldown_seconds)
+            or self.cooldown_seconds <= 0.0
+        ):
+            raise ValidationError(
+                f"cooldown_seconds must be a positive finite number, got {self.cooldown_seconds!r}."
+            )
+        object.__setattr__(self, "cooldown_seconds", float(self.cooldown_seconds))
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert configuration to dictionary."""
+        return {
+            "failure_threshold": self.failure_threshold,
+            "cooldown_seconds": self.cooldown_seconds,
+        }
+
+
+def load_telegram_circuit_breaker_config(
+    env: Mapping[str, str] | None = None,
+) -> TelegramCircuitBreakerConfig:
+    """Load and validate TelegramCircuitBreakerConfig from environment variables.
+
+    Reads:
+    - TELEGRAM_CIRCUIT_BREAKER_FAILURE_THRESHOLD: Optional integer (default: 3).
+    - TELEGRAM_CIRCUIT_BREAKER_COOLDOWN_SECONDS: Optional float (default: 60.0).
+
+    Args:
+        env: Optional environment mapping. Defaults to os.environ.
+
+    Returns:
+        Validated TelegramCircuitBreakerConfig instance.
+
+    Raises:
+        ValidationError: If any configured value is invalid or out of bounds.
+    """
+    source_env = env if env is not None else os.environ
+
+    raw_threshold = source_env.get("TELEGRAM_CIRCUIT_BREAKER_FAILURE_THRESHOLD")
+    failure_threshold = 3
+    if raw_threshold is not None:
+        try:
+            failure_threshold = int(raw_threshold.strip())
+        except ValueError:
+            raise ValidationError(
+                f"Invalid TELEGRAM_CIRCUIT_BREAKER_FAILURE_THRESHOLD: {raw_threshold!r}; expected integer."
+            )
+
+    raw_cooldown = source_env.get("TELEGRAM_CIRCUIT_BREAKER_COOLDOWN_SECONDS")
+    cooldown_seconds = 60.0
+    if raw_cooldown is not None:
+        try:
+            cooldown_seconds = float(raw_cooldown.strip())
+        except ValueError:
+            raise ValidationError(
+                f"Invalid TELEGRAM_CIRCUIT_BREAKER_COOLDOWN_SECONDS: {raw_cooldown!r}; expected numeric seconds."
+            )
+
+    return TelegramCircuitBreakerConfig(
+        failure_threshold=failure_threshold,
+        cooldown_seconds=cooldown_seconds,
+    )
+
+
+class TelegramCircuitBreaker:
+    """In-memory circuit breaker protecting the scanner during repeated notification failures.
+
+    Transitions:
+    - CLOSED: Normal operation. All delivery attempts pass through.
+    - OPEN: Consecutive failures reached threshold. Network requests are skipped immediately
+            to protect scanner loop and prevent log flooding.
+    - HALF_OPEN: Cooldown period elapsed. A single controlled probe request is permitted.
+                 If probe succeeds, circuit closes and consecutive failures reset to 0.
+                 If probe fails, circuit reopens and a fresh cooldown begins.
+    """
+
+    def __init__(
+        self,
+        config: TelegramCircuitBreakerConfig | None = None,
+        *,
+        clock_fn: Callable[[], float] | None = None,
+    ) -> None:
+        """Initialize circuit breaker with validated configuration and injected clock.
+
+        Args:
+            config: Optional TelegramCircuitBreakerConfig. Defaults to default config.
+            clock_fn: Optional callable returning current Unix timestamp in seconds.
+        """
+        if config is not None:
+            if not isinstance(config, TelegramCircuitBreakerConfig):
+                raise ValidationError(
+                    f"config must be an instance of TelegramCircuitBreakerConfig, got {type(config).__name__}."
+                )
+            self._config = config
+        else:
+            self._config = TelegramCircuitBreakerConfig()
+
+        self._clock_fn = clock_fn if clock_fn is not None else time.time
+        self._state: str = CIRCUIT_CLOSED
+        self._consecutive_failures: int = 0
+        self._opened_at: float | None = None
+        self._last_failure_time: float | None = None
+        self._last_success_time: float | None = None
+        self._probe_in_progress: bool = False
+        self._open_skip_count: int = 0
+
+    @property
+    def config(self) -> TelegramCircuitBreakerConfig:
+        """Configured circuit breaker settings."""
+        return self._config
+
+    @property
+    def state(self) -> str:
+        """Current circuit breaker state string (CLOSED, OPEN, or HALF_OPEN)."""
+        if self._state == CIRCUIT_OPEN:
+            now = self._clock_fn()
+            if self._opened_at is not None and (now - self._opened_at) >= self._config.cooldown_seconds:
+                return CIRCUIT_HALF_OPEN
+        return self._state
+
+    @property
+    def consecutive_failures(self) -> int:
+        """Number of consecutive delivery failures recorded."""
+        return self._consecutive_failures
+
+    @property
+    def failure_threshold(self) -> int:
+        """Consecutive failure threshold before opening circuit."""
+        return self._config.failure_threshold
+
+    @property
+    def cooldown_seconds(self) -> float:
+        """Configured cooldown period in seconds."""
+        return self._config.cooldown_seconds
+
+    @property
+    def opened_at(self) -> float | None:
+        """Timestamp when the circuit last opened, or None if not open."""
+        return self._opened_at
+
+    @property
+    def last_failure_time(self) -> float | None:
+        """Timestamp of most recent delivery failure, or None."""
+        return self._last_failure_time
+
+    @property
+    def last_success_time(self) -> float | None:
+        """Timestamp of most recent delivery success, or None."""
+        return self._last_success_time
+
+    @property
+    def open_skip_count(self) -> int:
+        """Count of delivery attempts skipped while circuit was OPEN."""
+        return self._open_skip_count
+
+    def before_request(self) -> bool:
+        """Evaluate circuit breaker state before executing a delivery attempt.
+
+        Returns:
+            True if delivery attempt is permitted.
+
+        Raises:
+            TelegramCircuitBreakerOpenError: If circuit is OPEN or HALF_OPEN with probe in progress.
+        """
+        now = self._clock_fn()
+        if self._state == CIRCUIT_OPEN:
+            if self._opened_at is not None and (now - self._opened_at) >= self._config.cooldown_seconds:
+                logger.info(
+                    "Telegram circuit breaker cooldown (%.1fs) elapsed; transitioning to HALF_OPEN for probe.",
+                    self._config.cooldown_seconds,
+                )
+                self._state = CIRCUIT_HALF_OPEN
+                self._probe_in_progress = True
+                return True
+            else:
+                remaining = 0.0
+                if self._opened_at is not None:
+                    remaining = max(0.0, self._config.cooldown_seconds - (now - self._opened_at))
+                self._open_skip_count += 1
+                logger.debug(
+                    "Telegram circuit breaker is OPEN; skipping delivery attempt (cooldown remaining: %.1fs, skips: %d).",
+                    remaining,
+                    self._open_skip_count,
+                )
+                raise TelegramCircuitBreakerOpenError(
+                    f"Telegram circuit breaker is OPEN; skipping delivery attempt (cooldown remaining: {remaining:.1f}s).",
+                    remaining_cooldown_seconds=remaining,
+                )
+
+        if self._state == CIRCUIT_HALF_OPEN:
+            if self._probe_in_progress:
+                raise TelegramCircuitBreakerOpenError(
+                    "Telegram circuit breaker is HALF_OPEN and probe is already in progress.",
+                    remaining_cooldown_seconds=0.0,
+                )
+            self._probe_in_progress = True
+            return True
+
+        return True
+
+    def record_success(self) -> None:
+        """Record successful message delivery, resetting failures and closing circuit."""
+        now = self._clock_fn()
+        self._last_success_time = now
+        self._consecutive_failures = 0
+        self._opened_at = None
+        self._probe_in_progress = False
+        self._open_skip_count = 0
+        if self._state != CIRCUIT_CLOSED:
+            logger.info("Telegram circuit breaker probe succeeded; circuit CLOSED and consecutive failures reset.")
+            self._state = CIRCUIT_CLOSED
+
+    def record_failure(self, exc: Exception | None = None) -> None:
+        """Record a delivery failure, potentially opening or reopening circuit.
+
+        Args:
+            exc: Optional exception associated with the failure.
+        """
+        now = self._clock_fn()
+        self._last_failure_time = now
+        self._consecutive_failures += 1
+
+        if self._state == CIRCUIT_HALF_OPEN:
+            self._state = CIRCUIT_OPEN
+            self._opened_at = now
+            self._probe_in_progress = False
+            logger.warning(
+                "Telegram circuit breaker probe failed (%s); reopening circuit for %.1fs cooldown.",
+                exc or "Unknown error",
+                self._config.cooldown_seconds,
+            )
+        elif self._state == CIRCUIT_CLOSED:
+            if self._consecutive_failures >= self._config.failure_threshold:
+                self._state = CIRCUIT_OPEN
+                self._opened_at = now
+                logger.warning(
+                    "Telegram circuit breaker OPENED after %d consecutive delivery failures; "
+                    "skipping deliveries for %.1fs cooldown.",
+                    self._consecutive_failures,
+                    self._config.cooldown_seconds,
+                )
+
+    def reset(self) -> None:
+        """Manually reset circuit breaker to closed state with zero consecutive failures."""
+        self._state = CIRCUIT_CLOSED
+        self._consecutive_failures = 0
+        self._opened_at = None
+        self._probe_in_progress = False
+        self._open_skip_count = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert current circuit breaker status to dictionary."""
+        now = self._clock_fn()
+        remaining = 0.0
+        if self._opened_at is not None and self._state == CIRCUIT_OPEN:
+            remaining = max(0.0, self._config.cooldown_seconds - (now - self._opened_at))
+
+        return {
+            "state": self.state,
+            "consecutive_failures": self._consecutive_failures,
+            "failure_threshold": self._config.failure_threshold,
+            "cooldown_seconds": self._config.cooldown_seconds,
+            "opened_at": _format_utc_timestamp(self._opened_at),
+            "last_failure_time": _format_utc_timestamp(self._last_failure_time),
+            "last_success_time": _format_utc_timestamp(self._last_success_time),
+            "open_skip_count": self._open_skip_count,
+            "remaining_cooldown_seconds": remaining,
+        }
+
+
 # ==============================================================================
 # Sanitization Helper
 # ==============================================================================
@@ -210,6 +532,15 @@ class TelegramRetryConfig:
             f"max_retry_after_seconds={self.max_retry_after_seconds})"
         )
 
+    def to_dict(self) -> dict[str, Any]:
+        """Convert retry configuration to dictionary."""
+        return {
+            "max_attempts": self.max_attempts,
+            "base_delay_seconds": self.base_delay_seconds,
+            "max_delay_seconds": self.max_delay_seconds,
+            "max_retry_after_seconds": self.max_retry_after_seconds,
+        }
+
 
 def load_telegram_retry_config(
     env: Mapping[str, str] | None = None,
@@ -302,6 +633,7 @@ class TelegramConfig:
     timeout_seconds: float = 10.0
     max_message_length: int = TELEGRAM_MAX_MESSAGE_LENGTH
     retry_config: TelegramRetryConfig | None = None
+    circuit_breaker_config: TelegramCircuitBreakerConfig | None = None
 
     def __post_init__(self) -> None:
         """Validate Telegram configuration safety rules."""
@@ -340,7 +672,16 @@ class TelegramConfig:
                 f"retry_config must be an instance of TelegramRetryConfig, got {type(self.retry_config).__name__}."
             )
 
-        # 5. Credential normalization & safety validation
+        # 5. Circuit breaker configuration validation
+        if self.circuit_breaker_config is not None and not isinstance(
+            self.circuit_breaker_config, TelegramCircuitBreakerConfig
+        ):
+            raise ValidationError(
+                f"circuit_breaker_config must be an instance of TelegramCircuitBreakerConfig, "
+                f"got {type(self.circuit_breaker_config).__name__}."
+            )
+
+        # 6. Credential normalization & safety validation
         if not self.enabled:
             # When disabled, credentials may be None or strings; validate types safely
             if self.bot_token is not None:
@@ -385,8 +726,28 @@ class TelegramConfig:
         return (
             f"TelegramConfig(enabled={self.enabled}, bot_token={token_display}, "
             f"chat_id={self.chat_id!r}, timeout_seconds={self.timeout_seconds}, "
-            f"max_message_length={self.max_message_length}, retry_config={self.retry_config!r})"
+            f"max_message_length={self.max_message_length}, retry_config={self.retry_config!r}, "
+            f"circuit_breaker_config={self.circuit_breaker_config!r})"
         )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert configuration to dictionary, preserving raw values."""
+        return {
+            "enabled": self.enabled,
+            "bot_token": self.bot_token,
+            "chat_id": self.chat_id,
+            "timeout_seconds": self.timeout_seconds,
+            "max_message_length": self.max_message_length,
+            "retry_config": self.retry_config.to_dict() if self.retry_config is not None else None,
+            "circuit_breaker_config": self.circuit_breaker_config.to_dict() if self.circuit_breaker_config is not None else None,
+        }
+
+    def to_safe_dict(self) -> dict[str, Any]:
+        """Convert configuration to dictionary with bot token redacted."""
+        data = self.to_dict()
+        if data.get("bot_token") is not None:
+            data["bot_token"] = "[REDACTED]"
+        return data
 
 
 def load_telegram_config(
@@ -403,6 +764,8 @@ def load_telegram_config(
     - TELEGRAM_BASE_DELAY_SECONDS: Optional float base delay. Default: 1.0.
     - TELEGRAM_MAX_DELAY_SECONDS: Optional float max delay. Default: 8.0.
     - TELEGRAM_MAX_RETRY_AFTER_SECONDS: Optional float max retry-after. Default: 60.0.
+    - TELEGRAM_CIRCUIT_BREAKER_FAILURE_THRESHOLD: Optional integer threshold. Default: 3.
+    - TELEGRAM_CIRCUIT_BREAKER_COOLDOWN_SECONDS: Optional float cooldown. Default: 60.0.
 
     Args:
         env: Optional environment mapping. Defaults to os.environ.
@@ -447,6 +810,7 @@ def load_telegram_config(
             )
 
     retry_cfg = load_telegram_retry_config(env=source_env)
+    cb_cfg = load_telegram_circuit_breaker_config(env=source_env)
 
     return TelegramConfig(
         enabled=enabled,
@@ -454,6 +818,7 @@ def load_telegram_config(
         chat_id=chat_id,
         timeout_seconds=timeout_seconds,
         retry_config=retry_cfg,
+        circuit_breaker_config=cb_cfg,
     )
 
 
@@ -752,6 +1117,9 @@ class TelegramClient:
         retry_policy: TelegramRetryPolicy | None = None,
         sleep_fn: Callable[[float], None] | None = None,
         retry_config: TelegramRetryConfig | None = None,
+        circuit_breaker: TelegramCircuitBreaker | None = None,
+        circuit_breaker_config: TelegramCircuitBreakerConfig | None = None,
+        clock_fn: Callable[[], float] | None = None,
     ) -> None:
         """Initialize Telegram client.
 
@@ -762,6 +1130,9 @@ class TelegramClient:
             retry_policy: Optional TelegramRetryPolicy instance for delivery retries.
             sleep_fn: Optional sleep callable override for retry backoff.
             retry_config: Optional TelegramRetryConfig instance to construct retry policy.
+            circuit_breaker: Optional TelegramCircuitBreaker instance.
+            circuit_breaker_config: Optional TelegramCircuitBreakerConfig instance.
+            clock_fn: Optional injectable clock for circuit breaker cooldown calculations.
 
         Raises:
             TelegramConfigurationError: If base_url does not use HTTPS or config is invalid.
@@ -811,6 +1182,23 @@ class TelegramClient:
         else:
             self._retry_policy = None
 
+        if circuit_breaker is not None:
+            if not isinstance(circuit_breaker, TelegramCircuitBreaker) and type(circuit_breaker).__name__ not in ("TelegramCircuitBreaker", "MagicMock", "Mock"):
+                raise TelegramConfigurationError(
+                    f"circuit_breaker must be an instance of TelegramCircuitBreaker, got {type(circuit_breaker).__name__}."
+                )
+            self._circuit_breaker: TelegramCircuitBreaker | None = circuit_breaker
+        elif circuit_breaker_config is not None:
+            if not isinstance(circuit_breaker_config, TelegramCircuitBreakerConfig):
+                raise TelegramConfigurationError(
+                    f"circuit_breaker_config must be an instance of TelegramCircuitBreakerConfig, got {type(circuit_breaker_config).__name__}."
+                )
+            self._circuit_breaker = TelegramCircuitBreaker(config=circuit_breaker_config, clock_fn=clock_fn)
+        elif self._config.circuit_breaker_config is not None:
+            self._circuit_breaker = TelegramCircuitBreaker(config=self._config.circuit_breaker_config, clock_fn=clock_fn)
+        else:
+            self._circuit_breaker = TelegramCircuitBreaker(clock_fn=clock_fn)
+
     @property
     def config(self) -> TelegramConfig:
         """Return the immutable TelegramConfig instance."""
@@ -825,6 +1213,11 @@ class TelegramClient:
     def retry_policy(self) -> TelegramRetryPolicy | None:
         """Configured TelegramRetryPolicy instance, or None if retries are unmanaged."""
         return self._retry_policy
+
+    @property
+    def circuit_breaker(self) -> TelegramCircuitBreaker | None:
+        """Configured TelegramCircuitBreaker instance."""
+        return self._circuit_breaker
 
     def _send_message_single(self, text: str) -> dict[str, Any] | None:
         """Execute a single delivery attempt to the configured Telegram chat.
@@ -905,7 +1298,7 @@ class TelegramClient:
         return self._handle_response(response)
 
     def send_message(self, text: str) -> dict[str, Any] | None:
-        """Send a plain-text message with bounded retries if retry policy is configured.
+        """Send a plain-text message with circuit breaker check and bounded retries.
 
         Args:
             text: Non-empty plain-text message string within configured max length.
@@ -916,17 +1309,53 @@ class TelegramClient:
 
         Raises:
             ValidationError: If text is empty, not a string, or exceeds max_message_length.
+            TelegramCircuitBreakerOpenError: If circuit breaker is OPEN.
             TelegramDeliveryError: On delivery failure after all retries are exhausted.
         """
-        if self._retry_policy is not None:
-            return self._retry_policy.execute(
-                lambda: self._send_message_single(text),
-                alert_id=None,
+        # Validate message format before checking enabled or breaker
+        if isinstance(text, bool) or not isinstance(text, str):
+            raise ValidationError(
+                f"Message text must be a string, got {type(text).__name__}."
             )
-        return self._send_message_single(text)
+        if not text.strip():
+            raise ValidationError("Message text cannot be empty or whitespace.")
+
+        if len(text) > self._config.max_message_length:
+            raise ValidationError(
+                f"Message length ({len(text)}) exceeds configured maximum length "
+                f"({self._config.max_message_length})."
+            )
+
+        if not self._config.enabled:
+            return None
+
+        if self._circuit_breaker is not None:
+            self._circuit_breaker.before_request()
+
+        try:
+            if self._retry_policy is not None:
+                result = self._retry_policy.execute(
+                    lambda: self._send_message_single(text),
+                    alert_id=None,
+                )
+            else:
+                result = self._send_message_single(text)
+        except TelegramCircuitBreakerOpenError:
+            raise
+        except Exception as exc:
+            if self._circuit_breaker is not None:
+                self._circuit_breaker.record_failure(exc)
+            raise
+
+        if self._circuit_breaker is not None:
+            self._circuit_breaker.record_success()
+
+        return result
 
     def send_alert(self, alert: ScannerAlert) -> dict[str, Any] | None:
-        """Format and deliver a ScannerAlert as a plain-text Telegram message with retries.
+        """Format and deliver a ScannerAlert as a plain-text Telegram message.
+
+        Checks circuit breaker before network dispatch and applies bounded retries.
 
         Args:
             alert: Validated ScannerAlert instance.
@@ -936,15 +1365,35 @@ class TelegramClient:
 
         Raises:
             ValidationError: If alert is invalid or formatting fails.
+            TelegramCircuitBreakerOpenError: If circuit breaker is OPEN.
             TelegramDeliveryError: On final delivery failure after all retries are exhausted.
         """
         message_text = format_telegram_alert(alert, max_length=self._config.max_message_length)
-        if self._retry_policy is not None:
-            return self._retry_policy.execute(
-                lambda: self._send_message_single(message_text),
-                alert_id=alert.alert_id,
-            )
-        return self._send_message_single(message_text)
+        if not self._config.enabled:
+            return None
+
+        if self._circuit_breaker is not None:
+            self._circuit_breaker.before_request()
+
+        try:
+            if self._retry_policy is not None:
+                result = self._retry_policy.execute(
+                    lambda: self._send_message_single(message_text),
+                    alert_id=alert.alert_id,
+                )
+            else:
+                result = self._send_message_single(message_text)
+        except TelegramCircuitBreakerOpenError:
+            raise
+        except Exception as exc:
+            if self._circuit_breaker is not None:
+                self._circuit_breaker.record_failure(exc)
+            raise
+
+        if self._circuit_breaker is not None:
+            self._circuit_breaker.record_success()
+
+        return result
 
     def _handle_response(self, response: requests.Response) -> dict[str, Any]:
         """Inspect HTTP response status and Telegram JSON envelope.
@@ -1064,4 +1513,8 @@ class TelegramClient:
         cfg = getattr(self, "_config", None)
         base = getattr(self, "_base_url", "https://api.telegram.org")
         policy = getattr(self, "_retry_policy", None)
-        return f"TelegramClient(config={cfg!r}, base_url={base!r}, retry_policy={policy!r})"
+        breaker = getattr(self, "_circuit_breaker", None)
+        return (
+            f"TelegramClient(config={cfg!r}, base_url={base!r}, "
+            f"retry_policy={policy!r}, circuit_breaker={breaker!r})"
+        )

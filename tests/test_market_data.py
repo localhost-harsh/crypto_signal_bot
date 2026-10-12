@@ -8,6 +8,8 @@ from src.config import AppConfig
 from src.market_data import (
     BinanceMarketDataClient,
     MarketDataError,
+    MarketDataRetryConfig,
+    MarketDataRetryPolicy,
     NetworkError,
     RateLimitError,
     SymbolNotFoundError,
@@ -338,3 +340,235 @@ def test_fetch_ticker_price_convenience_function():
         result = fetch_ticker_price("BTCUSDT")
         assert result == TickerPrice(symbol="BTCUSDT", price=67000.0)
         mock_get.assert_called_once_with("BTCUSDT")
+
+
+# ==============================================================================
+# Retry Policy & Resilience Tests
+# ==============================================================================
+
+def test_market_data_retry_config_validation():
+    """Verify MarketDataRetryConfig bounds validation."""
+    cfg = MarketDataRetryConfig(
+        max_attempts=4,
+        base_delay_seconds=0.2,
+        max_delay_seconds=2.0,
+        max_retry_after_seconds=15.0,
+        max_cumulative_delay_seconds=8.0,
+    )
+    assert cfg.max_attempts == 4
+    assert cfg.base_delay_seconds == 0.2
+    assert cfg.to_dict()["max_attempts"] == 4
+
+    # Invalid max_attempts
+    with pytest.raises(ValidationError, match="max_attempts"):
+        MarketDataRetryConfig(max_attempts=0)
+    with pytest.raises(ValidationError, match="max_attempts"):
+        MarketDataRetryConfig(max_attempts=True)  # type: ignore[arg-type]
+
+    # Invalid delays
+    with pytest.raises(ValidationError, match="base_delay_seconds"):
+        MarketDataRetryConfig(base_delay_seconds=-1.0)
+    with pytest.raises(ValidationError, match="max_delay_seconds"):
+        MarketDataRetryConfig(base_delay_seconds=2.0, max_delay_seconds=1.0)
+    with pytest.raises(ValidationError, match="max_retry_after_seconds"):
+        MarketDataRetryConfig(max_retry_after_seconds=-5.0)
+    with pytest.raises(ValidationError, match="max_cumulative_delay_seconds"):
+        MarketDataRetryConfig(max_cumulative_delay_seconds=-1.0)
+
+
+@pytest.mark.parametrize("status_code", [500, 502, 503, 504])
+def test_retry_policy_transient_http_server_errors_recover(status_code):
+    """Transient 5xx errors retry and return successfully when subsequent attempt passes."""
+    mock_fail = MagicMock(spec=requests.Response)
+    mock_fail.status_code = status_code
+    mock_fail.text = f"Error {status_code}"
+
+    mock_ok = MagicMock(spec=requests.Response)
+    mock_ok.status_code = 200
+    mock_ok.json.return_value = {"symbol": "BTCUSDT", "price": "65000.0"}
+
+    mock_session = MagicMock(spec=requests.Session)
+    mock_session.get.side_effect = [mock_fail, mock_ok]
+
+    delays: list[float] = []
+    retry_policy = MarketDataRetryPolicy(
+        config=MarketDataRetryConfig(max_attempts=3, base_delay_seconds=0.1),
+        sleep_fn=delays.append,
+    )
+    client = BinanceMarketDataClient(session=mock_session, retry_policy=retry_policy)
+
+    result = client.get_ticker_price("BTCUSDT")
+    assert result.price == 65000.0
+    assert mock_session.get.call_count == 2
+    assert delays == [0.1]
+
+
+def test_retry_policy_timeout_recovers():
+    """Request timeout recovers on next attempt."""
+    mock_ok = MagicMock(spec=requests.Response)
+    mock_ok.status_code = 200
+    mock_ok.json.return_value = {"symbol": "BTCUSDT", "price": "65000.0"}
+
+    mock_session = MagicMock(spec=requests.Session)
+    mock_session.get.side_effect = [requests.exceptions.Timeout("Read timeout"), mock_ok]
+
+    delays: list[float] = []
+    retry_policy = MarketDataRetryPolicy(
+        config=MarketDataRetryConfig(max_attempts=3, base_delay_seconds=0.2),
+        sleep_fn=delays.append,
+    )
+    client = BinanceMarketDataClient(session=mock_session, retry_policy=retry_policy)
+
+    result = client.get_ticker_price("BTCUSDT")
+    assert result.price == 65000.0
+    assert mock_session.get.call_count == 2
+    assert delays == [0.2]
+
+
+def test_retry_policy_connection_error_exhaustion():
+    """Connection error exhausts max_attempts and raises NetworkError."""
+    mock_session = MagicMock(spec=requests.Session)
+    mock_session.get.side_effect = requests.exceptions.ConnectionError("Connection dropped")
+
+    delays: list[float] = []
+    retry_policy = MarketDataRetryPolicy(
+        config=MarketDataRetryConfig(max_attempts=3, base_delay_seconds=0.1, max_delay_seconds=1.0),
+        sleep_fn=delays.append,
+    )
+    client = BinanceMarketDataClient(session=mock_session, retry_policy=retry_policy)
+
+    with pytest.raises(NetworkError, match="Connection error.*after 3 attempts"):
+        client.get_ticker_price("BTCUSDT")
+
+    assert mock_session.get.call_count == 3
+    assert delays == [0.1, 0.2]
+
+
+def test_retry_policy_rate_limit_with_valid_retry_after():
+    """HTTP 429 with valid Retry-After respects server delay and recovers."""
+    mock_429 = MagicMock(spec=requests.Response)
+    mock_429.status_code = 429
+    mock_429.headers = {"Retry-After": "2.5"}
+    mock_429.text = "Too Many Requests"
+
+    mock_ok = MagicMock(spec=requests.Response)
+    mock_ok.status_code = 200
+    mock_ok.json.return_value = {"symbol": "BTCUSDT", "price": "65000.0"}
+
+    mock_session = MagicMock(spec=requests.Session)
+    mock_session.get.side_effect = [mock_429, mock_ok]
+
+    delays: list[float] = []
+    retry_policy = MarketDataRetryPolicy(
+        config=MarketDataRetryConfig(max_attempts=3, max_retry_after_seconds=10.0),
+        sleep_fn=delays.append,
+    )
+    client = BinanceMarketDataClient(session=mock_session, retry_policy=retry_policy)
+
+    result = client.get_ticker_price("BTCUSDT")
+    assert result.price == 65000.0
+    assert mock_session.get.call_count == 2
+    assert delays == [2.5]
+
+
+def test_retry_policy_rate_limit_with_excessive_retry_after_fails_fast():
+    """HTTP 429 with Retry-After exceeding max_retry_after_seconds aborts immediately without sleep."""
+    mock_429 = MagicMock(spec=requests.Response)
+    mock_429.status_code = 429
+    mock_429.headers = {"Retry-After": "120"}
+    mock_429.text = "IP Banned for 2 minutes"
+
+    mock_session = MagicMock(spec=requests.Session)
+    mock_session.get.return_value = mock_429
+
+    delays: list[float] = []
+    retry_policy = MarketDataRetryPolicy(
+        config=MarketDataRetryConfig(max_attempts=3, max_retry_after_seconds=30.0),
+        sleep_fn=delays.append,
+    )
+    client = BinanceMarketDataClient(session=mock_session, retry_policy=retry_policy)
+
+    with pytest.raises(RateLimitError, match="Retry-After.*exceeds maximum permitted wait"):
+        client.get_ticker_price("BTCUSDT")
+
+    # Must fail fast on attempt 1 without sleeping
+    assert mock_session.get.call_count == 1
+    assert delays == []
+
+
+def test_retry_policy_rate_limit_without_retry_after_exponential_backoff():
+    """HTTP 429 without Retry-After uses exponential backoff and exhausts to RateLimitError."""
+    mock_429 = MagicMock(spec=requests.Response)
+    mock_429.status_code = 429
+    mock_429.headers = {}
+    mock_429.text = "Rate limit hit"
+
+    mock_session = MagicMock(spec=requests.Session)
+    mock_session.get.return_value = mock_429
+
+    delays: list[float] = []
+    retry_policy = MarketDataRetryPolicy(
+        config=MarketDataRetryConfig(max_attempts=3, base_delay_seconds=0.25, max_delay_seconds=2.0),
+        sleep_fn=delays.append,
+    )
+    client = BinanceMarketDataClient(session=mock_session, retry_policy=retry_policy)
+
+    with pytest.raises(RateLimitError, match="HTTP 429.*after 3 attempts"):
+        client.get_ticker_price("BTCUSDT")
+
+    assert mock_session.get.call_count == 3
+    assert delays == [0.25, 0.5]
+
+
+@pytest.mark.parametrize("status_code", [400, 404])
+def test_retry_policy_permanent_client_errors_fail_fast(status_code):
+    """HTTP 400 and 404 are permanent errors that never retry or sleep."""
+    mock_resp = MagicMock(spec=requests.Response)
+    mock_resp.status_code = status_code
+    mock_resp.text = f"Client error {status_code}"
+    mock_resp.json.return_value = {"code": -1121, "msg": "Invalid symbol"}
+
+    mock_session = MagicMock(spec=requests.Session)
+    mock_session.get.return_value = mock_resp
+
+    delays: list[float] = []
+    retry_policy = MarketDataRetryPolicy(
+        config=MarketDataRetryConfig(max_attempts=3),
+        sleep_fn=delays.append,
+    )
+    client = BinanceMarketDataClient(session=mock_session, retry_policy=retry_policy)
+
+    expected_err = SymbolNotFoundError if (status_code == 404 or status_code == 400) else MarketDataError
+    with pytest.raises(expected_err):
+        client.get_ticker_price("INVALID")
+
+    assert mock_session.get.call_count == 1
+    assert delays == []
+
+
+def test_retry_policy_bounded_cumulative_delay():
+    """Retries abort when cumulative delay budget is reached."""
+    mock_503 = MagicMock(spec=requests.Response)
+    mock_503.status_code = 503
+    mock_503.text = "Service Unavailable"
+
+    mock_session = MagicMock(spec=requests.Session)
+    mock_session.get.return_value = mock_503
+
+    delays: list[float] = []
+    retry_policy = MarketDataRetryPolicy(
+        config=MarketDataRetryConfig(
+            max_attempts=5,
+            base_delay_seconds=0.2,
+            max_delay_seconds=5.0,
+            max_cumulative_delay_seconds=0.3,
+        ),
+        sleep_fn=delays.append,
+    )
+    client = BinanceMarketDataClient(session=mock_session, retry_policy=retry_policy)
+
+    with pytest.raises(MarketDataError, match="Cumulative retry delay budget.*exhausted"):
+        client.get_ticker_price("BTCUSDT")
+
+    assert sum(delays) <= 0.3
+    assert mock_session.get.call_count <= 3

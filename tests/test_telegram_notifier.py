@@ -432,23 +432,23 @@ def test_format_telegram_alert_invalid_max_length(invalid_len: Any) -> None:
 
 def test_import_has_no_network_requests() -> None:
     """Verify importing telegram_notifier performs zero network requests."""
-    import importlib
+    import subprocess
     import sys
-    import src
-    import src.telegram_notifier
 
-    # Reloading module should be completely side-effect-free
-    reloaded = importlib.reload(src.telegram_notifier)
-
-    # Synchronize module references across test runner and package exports
-    this_mod = sys.modules.get(__name__)
-    if this_mod is not None:
-        for attr in dir(reloaded):
-            if hasattr(this_mod, attr):
-                setattr(this_mod, attr, getattr(reloaded, attr))
-    for attr in dir(reloaded):
-        if hasattr(src, attr):
-            setattr(src, attr, getattr(reloaded, attr))
+    # Execute import in an isolated subprocess to verify zero network requests
+    # without mutating in-process module dictionaries or exception class identities.
+    code = (
+        "import sys, unittest.mock\n"
+        "with unittest.mock.patch('requests.Session.send') as mock_send, \\\n"
+        "     unittest.mock.patch('requests.Session.get') as mock_get, \\\n"
+        "     unittest.mock.patch('requests.Session.post') as mock_post:\n"
+        "    import src.telegram_notifier\n"
+        "    assert not mock_send.called, 'Unexpected send call during import'\n"
+        "    assert not mock_get.called, 'Unexpected get call during import'\n"
+        "    assert not mock_post.called, 'Unexpected post call during import'\n"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert res.returncode == 0, f"Import had unexpected network calls: {res.stderr}"
 
 
 

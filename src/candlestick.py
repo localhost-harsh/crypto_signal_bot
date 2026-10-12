@@ -17,6 +17,7 @@ from src.config import AppConfig
 from src.market_data import (
     BinanceMarketDataClient,
     MarketDataError,
+    MarketDataRetryPolicy,
     NetworkError,
     RateLimitError,
     SymbolNotFoundError,
@@ -387,9 +388,10 @@ class CandlestickClient(BinanceMarketDataClient):
         config: AppConfig | None = None,
         session: requests.Session | None = None,
         cache: Any = None,
+        retry_policy: MarketDataRetryPolicy | None = None,
     ) -> None:
-        """Initialize candlestick client with optional custom configuration, session, and cache."""
-        super().__init__(config=config, session=session)
+        """Initialize candlestick client with optional custom configuration, session, cache, and retry policy."""
+        super().__init__(config=config, session=session, retry_policy=retry_policy)
         if cache is not None:
             self._cache = cache
         elif self.config.market_data_cache_enabled:
@@ -471,26 +473,11 @@ class CandlestickClient(BinanceMarketDataClient):
             "limit": valid_limit,
         }
 
-        try:
-            response = self._session.get(
-                url,
-                params=params,
-                timeout=self.config.binance_request_timeout_seconds,
-            )
-        except requests.exceptions.Timeout as exc:
-            raise NetworkError(
-                f"Request timed out while fetching candles for '{valid_symbol}' ({valid_tf}): {exc}"
-            ) from exc
-        except requests.exceptions.ConnectionError as exc:
-            raise NetworkError(
-                f"Connection error while fetching candles for '{valid_symbol}' ({valid_tf}): {exc}"
-            ) from exc
-        except requests.exceptions.RequestException as exc:
-            raise NetworkError(
-                f"Network error while fetching candles for '{valid_symbol}' ({valid_tf}): {exc}"
-            ) from exc
-
-        self._handle_http_status(response, f"{valid_symbol} ({valid_tf})")
+        response = self._get_with_retry(
+            url=url,
+            params=params,
+            identifier=f"{valid_symbol} ({valid_tf})",
+        )
 
         try:
             payload = response.json()
@@ -622,7 +609,10 @@ def fetch_candles(
     **kwargs: Any,
 ) -> list[Candle]:
     """Fetch candles for a single trading pair using default or provided client."""
-    active_client = client or CandlestickClient(config=config)
+    active_client = client or CandlestickClient(
+        config=config,
+        retry_policy=kwargs.pop("retry_policy", None),
+    )
     return active_client.get_candles(
         symbol=symbol,
         timeframe=timeframe,
@@ -645,7 +635,10 @@ def fetch_multi_timeframe_candles(
     **kwargs: Any,
 ) -> dict[str, list[Candle]]:
     """Fetch candles across multiple timeframes for a trading pair."""
-    active_client = client or CandlestickClient(config=config)
+    active_client = client or CandlestickClient(
+        config=config,
+        retry_policy=kwargs.pop("retry_policy", None),
+    )
     return active_client.get_multi_timeframe_candles(
         symbol=symbol,
         timeframes=timeframes,

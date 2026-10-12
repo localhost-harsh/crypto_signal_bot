@@ -8,6 +8,8 @@ from src.config import AppConfig
 from src.market_data import (
     BinanceMarketDataClient,
     MarketDataError,
+    MarketDataRetryConfig,
+    MarketDataRetryPolicy,
     NetworkError,
     RateLimitError,
     SymbolNotFoundError,
@@ -730,3 +732,86 @@ def test_candlestick_client_custom_config():
         params={"symbol": "ADAUSDT", "interval": "4h", "limit": 200},
         timeout=4.2,
     )
+
+
+def test_candlestick_client_retry_policy_recovers_from_500():
+    """CandlestickClient recovers from a transient HTTP 500 on get_candles."""
+    mock_fail = MagicMock(spec=requests.Response)
+    mock_fail.status_code = 500
+    mock_fail.text = "Internal Server Error"
+
+    mock_ok = MagicMock(spec=requests.Response)
+    mock_ok.status_code = 200
+    mock_ok.json.return_value = [SAMPLE_RAW_KLINE]
+
+    mock_session = MagicMock(spec=requests.Session)
+    mock_session.get.side_effect = [mock_fail, mock_ok]
+
+    delays: list[float] = []
+    policy = MarketDataRetryPolicy(
+        config=MarketDataRetryConfig(max_attempts=3, base_delay_seconds=0.1),
+        sleep_fn=delays.append,
+    )
+    client = CandlestickClient(session=mock_session, retry_policy=policy)
+
+    candles = client.get_candles("BTCUSDT", "1h")
+    assert len(candles) == 1
+    assert candles[0].close_price == 65200.0
+    assert mock_session.get.call_count == 2
+    assert delays == [0.1]
+
+
+def test_candlestick_client_retry_policy_exhaustion():
+    """CandlestickClient raises MarketDataError once retry attempts are exhausted."""
+    mock_503 = MagicMock(spec=requests.Response)
+    mock_503.status_code = 503
+    mock_503.text = "Service Unavailable"
+
+    mock_session = MagicMock(spec=requests.Session)
+    mock_session.get.return_value = mock_503
+
+    delays: list[float] = []
+    policy = MarketDataRetryPolicy(
+        config=MarketDataRetryConfig(max_attempts=3, base_delay_seconds=0.1),
+        sleep_fn=delays.append,
+    )
+    client = CandlestickClient(session=mock_session, retry_policy=policy)
+
+    with pytest.raises(MarketDataError, match="HTTP 503.*after 3 attempts"):
+        client.get_candles("BTCUSDT", "1h")
+
+    assert mock_session.get.call_count == 3
+    assert delays == [0.1, 0.2]
+
+
+def test_candlestick_client_multi_timeframe_single_layer_retry():
+    """get_multi_timeframe_candles retries each timeframe individually without nested multiplication."""
+    # 1h succeeds on 2nd attempt; 4h succeeds on 1st attempt
+    mock_1h_fail = MagicMock(spec=requests.Response)
+    mock_1h_fail.status_code = 502
+    mock_1h_fail.text = "Bad Gateway"
+
+    mock_1h_ok = MagicMock(spec=requests.Response)
+    mock_1h_ok.status_code = 200
+    mock_1h_ok.json.return_value = [SAMPLE_RAW_KLINE]
+
+    mock_4h_ok = MagicMock(spec=requests.Response)
+    mock_4h_ok.status_code = 200
+    mock_4h_ok.json.return_value = [SAMPLE_RAW_KLINE]
+
+    mock_session = MagicMock(spec=requests.Session)
+    mock_session.get.side_effect = [mock_1h_fail, mock_1h_ok, mock_4h_ok]
+
+    delays: list[float] = []
+    policy = MarketDataRetryPolicy(
+        config=MarketDataRetryConfig(max_attempts=3, base_delay_seconds=0.1),
+        sleep_fn=delays.append,
+    )
+    client = CandlestickClient(session=mock_session, retry_policy=policy)
+
+    res = client.get_multi_timeframe_candles("BTCUSDT", ["1h", "4h"])
+    assert len(res["1h"]) == 1
+    assert len(res["4h"]) == 1
+    # Total requests: exactly 2 for 1h (1 fail + 1 ok) + 1 for 4h = 3 total, exactly 1 sleep
+    assert mock_session.get.call_count == 3
+    assert delays == [0.1]

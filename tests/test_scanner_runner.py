@@ -543,11 +543,18 @@ def test_run_scanner_convenience_function() -> None:
 
 def test_module_import_has_no_side_effects() -> None:
     """Verify importing scanner_runner does not execute any scans or print output."""
-    import importlib
-    import src.scanner_runner
+    import subprocess
+    import sys
 
-    # Re-importing should not raise or block
-    importlib.reload(src.scanner_runner)
+    # Execute import in an isolated subprocess to verify zero import-time side effects
+    # without mutating in-process module dictionaries or reloading dependencies.
+    code = (
+        "import sys\n"
+        "import src.scanner_runner\n"
+        "assert hasattr(src.scanner_runner, 'ScannerRunner')\n"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert res.returncode == 0, f"Import had unexpected side effects: {res.stderr}"
 
 
 def test_main_cli_execution_with_iterations(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -579,6 +586,7 @@ def test_public_exports_and_all() -> None:
         "AlertDeduplicator",
         "MarketScanner",
         "ScannerRunner",
+        "SignalShutdownContext",
         "format_alert",
         "create_scanner_config_from_app_config",
         "create_scanner_runner",
@@ -1011,3 +1019,11 @@ def test_scanner_runner_with_real_client_and_retry_policy_exhaustion_rollback() 
     assert "Service Unavailable" in delivery_errors[0]
     # Alert was rolled back after final exhaustion!
     assert scanner.deduplicator.is_recorded_alert(alert) is False
+
+
+def test_create_scanner_runner_state_file_path_wiring(tmp_path):
+    """Verify state_file_path is properly wired through runner creation helpers."""
+    state_file = tmp_path / "runner_state.json"
+    runner = create_scanner_runner(state_file_path=state_file)
+    assert runner.scanner.config.state_file_path == str(state_file.resolve())
+    assert runner.scanner.deduplicator.state_file_path == state_file.resolve()

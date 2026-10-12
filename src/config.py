@@ -7,8 +7,10 @@ Crypto Signal Bot foundation.
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 from dotenv import load_dotenv
 
 # Root directory of the repository
@@ -16,6 +18,51 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 
 # Load local .env if present
 load_dotenv(ROOT_DIR / ".env")
+
+# Forbidden private exchange credentials that must NEVER be present
+FORBIDDEN_CREDENTIAL_KEYS: tuple[str, ...] = (
+    "BINANCE_API_KEY",
+    "BINANCE_API_SECRET",
+)
+
+# Supported log levels validated against standard Python logging levels
+VALID_LOG_LEVELS: tuple[str, ...] = (
+    "DEBUG",
+    "INFO",
+    "WARNING",
+    "ERROR",
+    "CRITICAL",
+)
+
+# Supported log formats
+VALID_LOG_FORMATS: tuple[str, ...] = (
+    "console",
+    "json",
+)
+
+
+def check_forbidden_credentials(env: Mapping[str, str] | None = None) -> None:
+    """Check environment variables for forbidden private exchange credentials.
+
+    The bot operates strictly on public market data and paper trading.
+    Private exchange API keys and secrets are prohibited to prevent
+    accidental credential exposure or unauthorized trading capabilities.
+
+    Args:
+        env: Optional mapping of environment variables. If None, os.environ is used.
+
+    Raises:
+        ValueError: If any forbidden private exchange credential is present and non-empty.
+    """
+    source_env = env if env is not None else os.environ
+    for key in FORBIDDEN_CREDENTIAL_KEYS:
+        val = source_env.get(key)
+        if val is not None and val.strip():
+            raise ValueError(
+                f"Safety Violation: Forbidden private credential '{key}' detected in environment. "
+                "The bot operates exclusively on public market data and simulated paper trading; "
+                "private exchange credentials are strictly prohibited."
+            )
 
 
 @dataclass(frozen=True)
@@ -27,6 +74,9 @@ class AppConfig:
     )
     log_level: str = field(
         default_factory=lambda: os.getenv("LOG_LEVEL", "INFO").strip().upper()
+    )
+    log_format: str = field(
+        default_factory=lambda: os.getenv("LOG_FORMAT", "console").strip().lower()
     )
     binance_public_base_url: str = field(
         default_factory=lambda: os.getenv(
@@ -84,9 +134,68 @@ class AppConfig:
             os.getenv("MARKET_DATA_FRESHNESS_MAX_AGE_SECONDS", "300.0")
         )
     )
+    scanner_state_file_path: str | None = field(
+        default_factory=lambda: os.getenv("SCANNER_STATE_FILE_PATH", "").strip() or None
+    )
 
-    def validate(self) -> None:
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> AppConfig:
+        """Instantiate AppConfig from a provided environment mapping or os.environ."""
+        source_env = env if env is not None else os.environ
+        return cls(
+            app_env=source_env.get("APP_ENV", "development").strip().lower(),
+            log_level=source_env.get("LOG_LEVEL", "INFO").strip().upper(),
+            log_format=source_env.get("LOG_FORMAT", "console").strip().lower(),
+            binance_public_base_url=source_env.get(
+                "BINANCE_PUBLIC_BASE_URL", "https://api.binance.com"
+            ).strip().rstrip("/"),
+            binance_request_timeout_seconds=float(
+                source_env.get("BINANCE_REQUEST_TIMEOUT_SECONDS", "10.0")
+            ),
+            default_symbols=tuple(
+                sym.strip().upper()
+                for sym in source_env.get("DEFAULT_SYMBOLS", "BTCUSDT,ETHUSDT").split(",")
+                if sym.strip()
+            ),
+            default_interval=source_env.get("DEFAULT_INTERVAL", "1h").strip(),
+            default_candle_limit=int(source_env.get("DEFAULT_CANDLE_LIMIT", "100")),
+            paper_trading_enabled=source_env.get("PAPER_TRADING_ENABLED", "true")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on"),
+            initial_paper_balance=float(
+                source_env.get("INITIAL_PAPER_BALANCE", "10000.0")
+            ),
+            base_currency=source_env.get("BASE_CURRENCY", "USDT").strip().upper(),
+            market_data_cache_enabled=source_env.get("MARKET_DATA_CACHE_ENABLED", "true")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on"),
+            market_data_cache_ttl_seconds=float(
+                source_env.get("MARKET_DATA_CACHE_TTL_SECONDS", "60.0")
+            ),
+            market_data_cache_max_entries=int(
+                source_env.get("MARKET_DATA_CACHE_MAX_ENTRIES", "100")
+            ),
+            market_data_freshness_max_age_seconds=float(
+                source_env.get("MARKET_DATA_FRESHNESS_MAX_AGE_SECONDS", "300.0")
+            ),
+            scanner_state_file_path=(
+                source_env.get("SCANNER_STATE_FILE_PATH", "").strip() or None
+            ),
+        )
+
+    def validate(self, env: Mapping[str, str] | None = None) -> None:
         """Validate safety constraints and configuration parameters."""
+        check_forbidden_credentials(env=env)
+        if self.log_level not in VALID_LOG_LEVELS:
+            raise ValueError(
+                f"Invalid LOG_LEVEL: '{self.log_level}'. Must be one of {VALID_LOG_LEVELS}."
+            )
+        if self.log_format not in VALID_LOG_FORMATS:
+            raise ValueError(
+                f"Invalid LOG_FORMAT: '{self.log_format}'. Must be one of {VALID_LOG_FORMATS}."
+            )
         if not self.binance_public_base_url.startswith(("http://", "https://")):
             raise ValueError(
                 f"Invalid BINANCE_PUBLIC_BASE_URL: '{self.binance_public_base_url}'. Must be HTTP/HTTPS."
@@ -111,10 +220,48 @@ class AppConfig:
             raise ValueError(
                 "Safety Violation: PAPER_TRADING_ENABLED must be True. Live trading is strictly prohibited."
             )
+        if self.scanner_state_file_path is not None:
+            if not isinstance(self.scanner_state_file_path, str) or not self.scanner_state_file_path.strip():
+                raise ValueError("SCANNER_STATE_FILE_PATH must be a non-empty string if configured.")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert configuration settings to a dictionary."""
+        return {
+            "app_env": self.app_env,
+            "log_level": self.log_level,
+            "log_format": self.log_format,
+            "binance_public_base_url": self.binance_public_base_url,
+            "binance_request_timeout_seconds": self.binance_request_timeout_seconds,
+            "default_symbols": list(self.default_symbols),
+            "default_interval": self.default_interval,
+            "default_candle_limit": self.default_candle_limit,
+            "paper_trading_enabled": self.paper_trading_enabled,
+            "initial_paper_balance": self.initial_paper_balance,
+            "base_currency": self.base_currency,
+            "market_data_cache_enabled": self.market_data_cache_enabled,
+            "market_data_cache_ttl_seconds": self.market_data_cache_ttl_seconds,
+            "market_data_cache_max_entries": self.market_data_cache_max_entries,
+            "market_data_freshness_max_age_seconds": self.market_data_freshness_max_age_seconds,
+            "scanner_state_file_path": self.scanner_state_file_path,
+        }
+
+    def to_safe_dict(self) -> dict[str, Any]:
+        """Convert configuration settings to a dictionary safe for serialization and logging."""
+        return self.to_dict()
 
 
-def load_config() -> AppConfig:
-    """Instantiate and validate application configuration."""
-    config = AppConfig()
-    config.validate()
+def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
+    """Instantiate and validate application configuration.
+
+    Args:
+        env: Optional environment mapping. If omitted, os.environ is used.
+
+    Returns:
+        Validated AppConfig instance.
+
+    Raises:
+        ValueError: If configuration values or safety guardrails are violated.
+    """
+    config = AppConfig.from_env(env=env)
+    config.validate(env=env)
     return config

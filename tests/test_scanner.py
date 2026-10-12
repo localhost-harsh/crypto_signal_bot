@@ -15,10 +15,13 @@ Comprehensive test suite verifying:
 
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import FrozenInstanceError
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Sequence
+from unittest.mock import patch
 
 import pytest
 
@@ -1329,3 +1332,269 @@ def test_market_scanner_end_to_end_real_signal_engine() -> None:
 
     # Repeated scan deduplicates
     assert scanner.scan_symbol(symbol, reference_time_ms=ref_time) is None
+
+
+# ==============================================================================
+# 9. Persistent Alert Deduplication Tests (Milestone 12 Step 4)
+# ==============================================================================
+
+def test_deduplicator_in_memory_only_when_state_file_none() -> None:
+    """Verify deduplicator operates purely in-memory with zero disk interaction when state_file_path=None."""
+    dedup = AlertDeduplicator(max_history=500, state_file_path=None)
+    assert dedup.state_file_path is None
+    assert dedup.size == 0
+
+    assert dedup.record("BTCUSDT", "5m", 1_700_000_000_000) is True
+    assert dedup.is_recorded("BTCUSDT", "5m", 1_700_000_000_000) is True
+    assert dedup.size == 1
+
+
+@pytest.mark.parametrize(
+    "invalid_path,err_match",
+    [
+        (True, "must be a string or Path"),
+        (False, "must be a string or Path"),
+        (12345, "must be a string or Path"),
+        ([], "must be a string or Path"),
+        ("", "cannot be empty"),
+        ("   ", "cannot be empty"),
+    ],
+)
+def test_deduplicator_invalid_state_file_path(invalid_path: object, err_match: str) -> None:
+    """Verify non-string/Path, boolean, or blank state_file_path raises ValidationError."""
+    with pytest.raises(ValidationError, match=err_match):
+        AlertDeduplicator(state_file_path=invalid_path)  # type: ignore[arg-type]
+
+
+def test_deduplicator_atomic_persistence_and_reload(tmp_path: Path) -> None:
+    """Verify atomic persistence on record and successful reload across new deduplicator instances."""
+    state_file = tmp_path / "alerts_state.json"
+    dedup1 = AlertDeduplicator(max_history=100, state_file_path=state_file)
+    assert dedup1.state_file_path == state_file.resolve()
+    assert not state_file.exists()
+
+    ts1 = 1_700_000_300_000
+    ts2 = 1_700_000_600_000
+    assert dedup1.record("BTCUSDT", "5m", ts1) is True
+    assert dedup1.record("ETHUSDT", "15m", ts2) is True
+    assert dedup1.size == 2
+
+    # Check file exists and contains valid JSON payload
+    assert state_file.exists()
+    with open(state_file, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    assert data["version"] == 1
+    assert data["max_history"] == 100
+    assert len(data["entries"]) == 2
+    assert data["entries"][0]["symbol"] == "BTCUSDT"
+    assert data["entries"][0]["timeframe"] == "5m"
+    assert data["entries"][0]["candle_close_time"] == ts1
+    assert data["entries"][1]["symbol"] == "ETHUSDT"
+    assert data["entries"][1]["timeframe"] == "15m"
+    assert data["entries"][1]["candle_close_time"] == ts2
+
+    # Create new deduplicator instance reading same state file (simulating process restart)
+    dedup2 = AlertDeduplicator(max_history=100, state_file_path=state_file)
+    assert dedup2.size == 2
+    assert dedup2.is_recorded("BTCUSDT", "5m", ts1) is True
+    assert dedup2.is_recorded("ETHUSDT", "15m", ts2) is True
+    assert dedup2.is_recorded("SOLUSDT", "5m", ts1) is False
+
+    # Attempting to record already-persisted alert returns False (deduplicated)
+    assert dedup2.record("BTCUSDT", "5m", ts1) is False
+
+
+def test_deduplicator_reload_respects_max_history(tmp_path: Path) -> None:
+    """Verify reloading from disk strictly respects max_history limit, retaining newest entries."""
+    state_file = tmp_path / "bounded_state.json"
+    raw_payload = {
+        "version": 1,
+        "max_history": 10,
+        "updated_at": 1_700_000_000_000,
+        "entries": [
+            {"symbol": "BTCUSDT", "timeframe": "5m", "candle_close_time": 1_700_000_001_000, "recorded_at": 1},
+            {"symbol": "BTCUSDT", "timeframe": "5m", "candle_close_time": 1_700_000_002_000, "recorded_at": 2},
+            {"symbol": "BTCUSDT", "timeframe": "5m", "candle_close_time": 1_700_000_003_000, "recorded_at": 3},
+            {"symbol": "BTCUSDT", "timeframe": "5m", "candle_close_time": 1_700_000_004_000, "recorded_at": 4},
+            {"symbol": "BTCUSDT", "timeframe": "5m", "candle_close_time": 1_700_000_005_000, "recorded_at": 5},
+        ],
+    }
+    with open(state_file, "w", encoding="utf-8") as f:
+        json.dump(raw_payload, f)
+
+    # Initialize deduplicator with max_history=3
+    dedup = AlertDeduplicator(max_history=3, state_file_path=state_file)
+    assert dedup.size == 3
+
+    # Oldest 2 entries (1_000, 2_000) must be discarded
+    assert not dedup.is_recorded("BTCUSDT", "5m", 1_700_000_001_000)
+    assert not dedup.is_recorded("BTCUSDT", "5m", 1_700_000_002_000)
+    # Newest 3 entries (3_000, 4_000, 5_000) must be present
+    assert dedup.is_recorded("BTCUSDT", "5m", 1_700_000_003_000)
+    assert dedup.is_recorded("BTCUSDT", "5m", 1_700_000_004_000)
+    assert dedup.is_recorded("BTCUSDT", "5m", 1_700_000_005_000)
+
+
+def test_deduplicator_corrupted_json_quarantined_and_recovers(tmp_path: Path) -> None:
+    """Verify corrupted JSON is quarantined with timestamped .bak extension, and in-memory operations continue."""
+    state_file = tmp_path / "corrupted_state.json"
+    state_file.write_text("{malformed: json, not complete...", encoding="utf-8")
+
+    dedup = AlertDeduplicator(max_history=100, state_file_path=state_file)
+    # In-memory deduplicator starts clean with 0 items
+    assert dedup.size == 0
+
+    # Diagnostic backup file exists in the directory
+    backups = list(tmp_path.glob("corrupted_state.corrupted.*.bak"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == "{malformed: json, not complete..."
+
+    # Recording new items succeeds and writes clean state file
+    assert dedup.record("BTCUSDT", "1h", 1_700_000_000_000) is True
+    assert state_file.exists()
+    with open(state_file, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    assert len(data["entries"]) == 1
+
+
+def test_deduplicator_invalid_schema_quarantined_and_recovers(tmp_path: Path) -> None:
+    """Verify invalid JSON schema (e.g. list instead of dict, or missing entries) is safely quarantined."""
+    state_file = tmp_path / "bad_schema.json"
+    state_file.write_text(json.dumps(["not", "a", "dict"]), encoding="utf-8")
+
+    dedup = AlertDeduplicator(max_history=100, state_file_path=state_file)
+    assert dedup.size == 0
+
+    backups = list(tmp_path.glob("bad_schema.corrupted.*.bak"))
+    assert len(backups) == 1
+
+
+def test_deduplicator_skips_invalid_individual_entries_on_load(tmp_path: Path) -> None:
+    """Verify single corrupted entries within a valid JSON schema are skipped without aborting valid entries."""
+    state_file = tmp_path / "partial_corrupt.json"
+    payload = {
+        "version": 1,
+        "max_history": 100,
+        "entries": [
+            {"symbol": "BTCUSDT", "timeframe": "5m", "candle_close_time": 1_700_000_000_000},
+            {"symbol": "INVALID!", "timeframe": "5m", "candle_close_time": 1_700_000_001_000},  # bad symbol
+            {"symbol": "ETHUSDT", "timeframe": "bad_tf", "candle_close_time": 1_700_000_002_000},  # bad tf
+            {"symbol": "ETHUSDT", "timeframe": "15m", "candle_close_time": -100},  # negative close time
+            {"symbol": "SOLUSDT", "timeframe": "1h", "candle_close_time": 1_700_000_004_000},  # valid
+        ],
+    }
+    state_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    dedup = AlertDeduplicator(max_history=100, state_file_path=state_file)
+    assert dedup.size == 2
+    assert dedup.is_recorded("BTCUSDT", "5m", 1_700_000_000_000) is True
+    assert dedup.is_recorded("SOLUSDT", "1h", 1_700_000_004_000) is True
+
+
+def test_deduplicator_missing_file_creates_parent_and_persists(tmp_path: Path) -> None:
+    """Verify non-existent state file starts clean and creates nested parent directory on first write."""
+    state_file = tmp_path / "sub" / "deep" / "state.json"
+    assert not state_file.parent.exists()
+
+    dedup = AlertDeduplicator(max_history=100, state_file_path=state_file)
+    assert dedup.size == 0
+
+    assert dedup.record("BTCUSDT", "5m", 1_700_000_000_000) is True
+    assert state_file.exists()
+    assert dedup.size == 1
+
+
+def test_deduplicator_unrecord_and_clear_persists_state(tmp_path: Path) -> None:
+    """Verify unrecord and clear update the persistent state file atomically."""
+    state_file = tmp_path / "unrecord_state.json"
+    dedup = AlertDeduplicator(max_history=100, state_file_path=state_file)
+
+    dedup.record("BTCUSDT", "5m", 1_700_000_000_000)
+    dedup.record("ETHUSDT", "15m", 1_700_000_100_000)
+    assert dedup.size == 2
+
+    # Unrecord one entry
+    assert dedup.unrecord("BTCUSDT", "5m", 1_700_000_000_000) is True
+    assert dedup.size == 1
+
+    with open(state_file, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    assert len(data["entries"]) == 1
+    assert data["entries"][0]["symbol"] == "ETHUSDT"
+
+    # Clear all entries
+    dedup.clear()
+    assert dedup.size == 0
+    with open(state_file, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    assert len(data["entries"]) == 0
+
+
+def test_deduplicator_persistence_failure_does_not_crash_in_memory(tmp_path: Path) -> None:
+    """Verify persistence failure (e.g. permission or replace error) does not crash or corrupt in-memory registry."""
+    state_file = tmp_path / "fail_state.json"
+    dedup = AlertDeduplicator(max_history=100, state_file_path=state_file)
+
+    with patch("os.replace", side_effect=OSError("Read-only filesystem")):
+        # Must not raise; logs warning and updates in-memory registry
+        recorded = dedup.record("BTCUSDT", "5m", 1_700_000_000_000)
+        assert recorded is True
+        assert dedup.size == 1
+        assert dedup.is_recorded("BTCUSDT", "5m", 1_700_000_000_000) is True
+
+
+def test_market_scanner_restart_with_persistent_deduplication(tmp_path: Path) -> None:
+    """Verify MarketScanner restart recovery: already-alerted closed candles are not duplicated across restarts."""
+    state_file = tmp_path / "scanner_persistence.json"
+    symbol = "BTCUSDT"
+    base_ts = 1_700_000_000_000
+
+    candles = [
+        Candle(
+            symbol=symbol,
+            timeframe="5m",
+            open_time=base_ts + i * 300_000,
+            open_price=100.0 + i,
+            high_price=102.0 + i,
+            low_price=99.0 + i,
+            close_price=101.5 + i,
+            volume=50.0,
+            close_time=base_ts + (i + 1) * 300_000 - 1,
+            is_closed=True,
+        )
+        for i in range(50)
+    ]
+    last_candle = candles[-1]
+    ref_time = last_candle.close_time + 10_000
+
+    client = StubCandlestickClient(candle_map={(symbol, "5m"): candles})
+    real_engine = SignalEngine()
+
+    # Instance 1: runs scan and emits alert
+    config1 = ScannerConfig(
+        symbols=[symbol],
+        candle_limit=100,
+        alert_on_signals=(SIGNAL_BUY, SIGNAL_SELL, SIGNAL_HOLD),
+        state_file_path=state_file,
+    )
+    scanner1 = MarketScanner(config1, client, real_engine)
+    alert1 = scanner1.scan_symbol(symbol, reference_time_ms=ref_time)
+    assert alert1 is not None
+    assert alert1.candle_close_time == last_candle.close_time
+
+    # State file was created and contains the alert key
+    assert state_file.exists()
+
+    # Instance 2 (simulating restart after process crash or termination)
+    config2 = ScannerConfig(
+        symbols=[symbol],
+        candle_limit=100,
+        alert_on_signals=(SIGNAL_BUY, SIGNAL_SELL, SIGNAL_HOLD),
+        state_file_path=state_file,
+    )
+    scanner2 = MarketScanner(config2, client, real_engine)
+
+    # Scanner 2 evaluates same market data candle: alert is suppressed as duplicate
+    alert2 = scanner2.scan_symbol(symbol, reference_time_ms=ref_time)
+    assert alert2 is None

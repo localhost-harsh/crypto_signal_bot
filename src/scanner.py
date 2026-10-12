@@ -6,13 +6,18 @@ and core market scanning engine for the cryptocurrency market intelligence scann
 
 from __future__ import annotations
 
+import json
 import logging
 import math
+import os
+import tempfile
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
 from types import MappingProxyType
-from typing import Sequence
+from typing import Any, Sequence
 
 from src.analysis import SUPPORTED_REGIMES
 from src.candlestick import (
@@ -60,6 +65,7 @@ class ScannerConfig:
     poll_interval_seconds: float = 30.0
     alert_on_signals: tuple[str, ...] = (SIGNAL_BUY, SIGNAL_SELL)
     max_dedup_history: int = 1000
+    state_file_path: str | Path | None = None
 
     def __post_init__(self) -> None:
         """Strictly validate and normalize all scanner configuration parameters."""
@@ -154,6 +160,17 @@ class ScannerConfig:
                 f"max_dedup_history ({self.max_dedup_history}) must be at least the number of "
                 f"configured symbols ({len(self.symbols)}) to prevent watchlist self-eviction during a single scan."
             )
+
+        # 8. State file path validation
+        if self.state_file_path is not None:
+            if isinstance(self.state_file_path, bool) or not isinstance(self.state_file_path, (str, Path)):
+                raise ValidationError(
+                    f"state_file_path must be a string or Path, got {type(self.state_file_path).__name__}."
+                )
+            path_str = str(self.state_file_path).strip()
+            if not path_str:
+                raise ValidationError("state_file_path cannot be empty or whitespace.")
+            object.__setattr__(self, "state_file_path", path_str)
 
 
 # ==============================================================================
@@ -267,7 +284,7 @@ class ScannerAlert:
 # ==============================================================================
 
 class AlertDeduplicator:
-    """Bounded in-memory deduplication registry for candle-level alerts.
+    """Bounded in-memory and optionally persistent deduplication registry for candle-level alerts.
 
     Key Architecture:
     The deduplication key is strictly composite: `(symbol, timeframe, candle_close_time)`.
@@ -279,16 +296,32 @@ class AlertDeduplicator:
     keys exceeds `max_history`, the oldest recorded key is evicted (FIFO).
     Because capacity is bounded to prevent unbounded memory growth, an evicted candle key
     may eventually be recorded again if re-evaluated after falling out of the history buffer.
+
+    Persistence & Reliability:
+    - Pure in-memory operation when `state_file_path=None` (zero filesystem interaction).
+    - When `state_file_path` is configured, state is atomically persisted to disk via
+      temporary file replacement (NamedTemporaryFile flush + fsync + os.replace).
+    - Safely reloads valid persisted history on startup so previously recorded alerts
+      remain deduplicated across process restarts.
+    - If a corrupted or malformed state file is detected, it is safely quarantined with
+      a unique timestamped .bak extension preserving diagnostic evidence without crashing.
+    - Filesystem write or permission errors are logged as warnings and never crash the scanner.
     """
 
-    def __init__(self, max_history: int = 1000) -> None:
-        """Initialize deduplicator with validated maximum retention capacity.
+    def __init__(
+        self,
+        max_history: int = 1000,
+        state_file_path: str | Path | None = None,
+    ) -> None:
+        """Initialize deduplicator with validated retention capacity and optional persistence.
 
         Args:
-            max_history: Maximum number of composite alert keys to retain in memory.
+            max_history: Maximum number of composite alert keys to retain in memory and on disk.
+            state_file_path: Optional filesystem path for JSON state persistence.
 
         Raises:
-            ValidationError: If max_history is boolean, non-integer, or <= 0.
+            ValidationError: If max_history is boolean, non-integer, or <= 0, or if
+                             state_file_path is boolean, non-string/Path, or empty.
         """
         if isinstance(max_history, bool) or not isinstance(max_history, int):
             raise ValidationError(
@@ -298,12 +331,39 @@ class AlertDeduplicator:
             raise ValidationError(f"max_history must be strictly positive, got {max_history}.")
 
         self._max_history: int = max_history
-        self._seen: OrderedDict[tuple[str, str, int], None] = OrderedDict()
+
+        if state_file_path is not None:
+            if isinstance(state_file_path, bool) or not isinstance(state_file_path, (str, Path)):
+                raise ValidationError(
+                    f"state_file_path must be a string or Path, got {type(state_file_path).__name__}."
+                )
+            path_str = str(state_file_path).strip()
+            if not path_str:
+                raise ValidationError("state_file_path cannot be empty or whitespace.")
+            self._state_file_path: Path | None = Path(path_str).resolve()
+        else:
+            self._state_file_path = None
+
+        self._seen: OrderedDict[tuple[str, str, int], int] = OrderedDict()
+        self._last_persistence_error: str | None = None
+
+        if self._state_file_path is not None:
+            self._load_state()
 
     @property
     def max_history(self) -> int:
         """Maximum retention capacity of the deduplicator."""
         return self._max_history
+
+    @property
+    def state_file_path(self) -> Path | None:
+        """Configured persistence path, or None for in-memory operation."""
+        return self._state_file_path
+
+    @property
+    def last_persistence_error(self) -> str | None:
+        """Most recent persistence error string, or None if healthy or in-memory."""
+        return self._last_persistence_error
 
     @property
     def size(self) -> int:
@@ -329,6 +389,171 @@ class AlertDeduplicator:
                 f"candle_close_time must be positive integer epoch ms, got {candle_close_time!r}."
             )
         return (valid_sym, valid_tf, candle_close_time)
+
+    def _load_state(self) -> None:
+        """Load persisted deduplication history from disk with schema and corruption protection."""
+        if self._state_file_path is None or not self._state_file_path.exists():
+            return
+
+        if not self._state_file_path.is_file():
+            logger.warning(
+                "Configured state_file_path '%s' is not a regular file. Continuing with in-memory state.",
+                self._state_file_path,
+            )
+            return
+
+        try:
+            with open(self._state_file_path, "r", encoding="utf-8") as f:
+                raw_text = f.read()
+        except (OSError, PermissionError) as exc:
+            logger.warning(
+                "Could not read alert deduplication state file '%s': %s. Continuing with in-memory state.",
+                self._state_file_path,
+                exc,
+            )
+            return
+
+        if not raw_text.strip():
+            logger.warning(
+                "Empty state file encountered at '%s'. Quarantining and starting fresh.",
+                self._state_file_path,
+            )
+            self._quarantine_corrupted_file()
+            return
+
+        try:
+            data = json.loads(raw_text)
+        except Exception as exc:
+            logger.warning(
+                "Corrupted JSON in state file '%s': %s. Preserving diagnostic file and starting fresh.",
+                self._state_file_path,
+                exc,
+            )
+            self._quarantine_corrupted_file()
+            return
+
+        if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+            logger.warning(
+                "Invalid schema in state file '%s' (expected JSON object with 'entries' list). "
+                "Preserving diagnostic file and starting fresh.",
+                self._state_file_path,
+            )
+            self._quarantine_corrupted_file()
+            return
+
+        valid_entries: list[tuple[tuple[str, str, int], int]] = []
+        for entry in data["entries"]:
+            if not isinstance(entry, dict):
+                continue
+            sym = entry.get("symbol")
+            tf = entry.get("timeframe")
+            close_ts = entry.get("candle_close_time")
+            rec_at = entry.get("recorded_at")
+            try:
+                norm_key = self._normalize_key(sym, tf, close_ts)
+                rec_ts = (
+                    int(rec_at)
+                    if (
+                        isinstance(rec_at, (int, float))
+                        and not isinstance(rec_at, bool)
+                        and rec_at > 0
+                    )
+                    else norm_key[2]
+                )
+                valid_entries.append((norm_key, rec_ts))
+            except ValidationError:
+                continue
+
+        if len(valid_entries) > self._max_history:
+            valid_entries = valid_entries[-self._max_history:]
+
+        for key, rec_ts in valid_entries:
+            self._seen[key] = rec_ts
+
+        logger.info(
+            "Loaded %d persisted alert deduplication entries from '%s'.",
+            len(self._seen),
+            self._state_file_path,
+        )
+
+    def _quarantine_corrupted_file(self) -> None:
+        """Move corrupted state file to a safe, unique timestamped backup destination."""
+        if self._state_file_path is None or not self._state_file_path.exists():
+            return
+        timestamp_str = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+        quarantine_path = self._state_file_path.with_name(
+            f"{self._state_file_path.stem}.corrupted.{timestamp_str}.bak"
+        )
+        try:
+            os.replace(self._state_file_path, quarantine_path)
+            logger.warning(
+                "Corrupted alert deduplication state preserved at '%s'.",
+                quarantine_path,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to quarantine corrupted state file '%s' to '%s': %s.",
+                self._state_file_path,
+                quarantine_path,
+                exc,
+            )
+
+    def _persist_state(self) -> None:
+        """Atomically persist active deduplication state to state_file_path."""
+        if self._state_file_path is None:
+            return
+        try:
+            target_dir = self._state_file_path.parent
+            target_dir.mkdir(parents=True, exist_ok=True)
+
+            now_ms = int(time.time() * 1000)
+            payload = {
+                "version": 1,
+                "max_history": self._max_history,
+                "updated_at": now_ms,
+                "entries": [
+                    {
+                        "symbol": key[0],
+                        "timeframe": key[1],
+                        "candle_close_time": key[2],
+                        "recorded_at": rec_ts,
+                    }
+                    for key, rec_ts in self._seen.items()
+                ],
+            }
+            encoded = json.dumps(payload, indent=2)
+
+            tmp_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=target_dir,
+                    prefix=f"{self._state_file_path.stem}_tmp_",
+                    suffix=".tmp",
+                    delete=False,
+                ) as tmp_file:
+                    tmp_path = Path(tmp_file.name)
+                    tmp_file.write(encoded)
+                    tmp_file.flush()
+                    os.fsync(tmp_file.fileno())
+
+                os.replace(tmp_path, self._state_file_path)
+                self._last_persistence_error = None
+            except Exception:
+                if tmp_path is not None and tmp_path.exists():
+                    try:
+                        tmp_path.unlink()
+                    except Exception:
+                        pass
+                raise
+        except Exception as exc:
+            self._last_persistence_error = str(exc)
+            logger.warning(
+                "Failed to persist alert deduplication state to '%s': %s. Continuing in-memory.",
+                self._state_file_path,
+                exc,
+            )
 
     def is_recorded(self, symbol: str, timeframe: str, candle_close_time: int) -> bool:
         """Check whether a candle evaluation key has already been recorded.
@@ -365,7 +590,8 @@ class AlertDeduplicator:
 
         If the key is already present, this is a no-op that returns False.
         If the key is new, it is inserted and True is returned. If capacity
-        is exceeded, the oldest recorded key is evicted.
+        is exceeded, the oldest recorded key is evicted. When state_file_path
+        is configured, the updated registry is atomically persisted.
 
         Args:
             symbol: Trading pair ticker symbol.
@@ -379,11 +605,12 @@ class AlertDeduplicator:
         if key in self._seen:
             return False
 
-        self._seen[key] = None
+        self._seen[key] = int(time.time() * 1000)
 
         if len(self._seen) > self._max_history:
             self._seen.popitem(last=False)
 
+        self._persist_state()
         return True
 
     def record_alert(self, alert: ScannerAlert) -> bool:
@@ -402,8 +629,9 @@ class AlertDeduplicator:
         return self.record(alert.symbol, alert.timeframe, alert.candle_close_time)
 
     def clear(self) -> None:
-        """Clear all recorded deduplication keys from memory."""
+        """Clear all recorded deduplication keys from memory and disk."""
         self._seen.clear()
+        self._persist_state()
 
     def unrecord(self, symbol: str, timeframe: str, candle_close_time: int) -> bool:
         """Remove a candle evaluation key from the deduplication registry.
@@ -422,6 +650,7 @@ class AlertDeduplicator:
         key = self._normalize_key(symbol, timeframe, candle_close_time)
         if key in self._seen:
             del self._seen[key]
+            self._persist_state()
             return True
         return False
 
@@ -487,7 +716,10 @@ class MarketScanner:
             )
 
         if deduplicator is None:
-            dedup = AlertDeduplicator(max_history=config.max_dedup_history)
+            dedup = AlertDeduplicator(
+                max_history=config.max_dedup_history,
+                state_file_path=config.state_file_path,
+            )
         else:
             if not isinstance(deduplicator, AlertDeduplicator):
                 raise ValidationError(
@@ -508,6 +740,7 @@ class MarketScanner:
         self._candlestick_client = candlestick_client
         self._signal_engine = signal_engine
         self._deduplicator = dedup
+        self._last_successful_market_data_time: int | None = None
 
     @property
     def config(self) -> ScannerConfig:
@@ -528,6 +761,11 @@ class MarketScanner:
     def deduplicator(self) -> AlertDeduplicator:
         """Injected bounded in-memory alert deduplicator."""
         return self._deduplicator
+
+    @property
+    def last_successful_market_data_time(self) -> int | None:
+        """Epoch ms timestamp of most recent successful candlestick data fetch."""
+        return self._last_successful_market_data_time
 
     def scan_symbol(
         self,
@@ -576,6 +814,7 @@ class MarketScanner:
             now_ms=reference_time_ms,
             closed_only=True,
         )
+        self._last_successful_market_data_time = int(time.time() * 1000)
 
         # 2. Strict closed-candle filtering and look-ahead bias protection
         closed_candles = [
@@ -697,3 +936,16 @@ class MarketScanner:
                 continue
 
         return alerts
+
+    def close(self) -> None:
+        """Close underlying market data resources if owned or supported."""
+        if hasattr(self._candlestick_client, "close"):
+            self._candlestick_client.close()
+
+    def __enter__(self) -> MarketScanner:
+        """Enter context manager."""
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        """Exit context manager, closing underlying market data resources."""
+        self.close()

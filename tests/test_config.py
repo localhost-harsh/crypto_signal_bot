@@ -2,7 +2,16 @@
 
 from pathlib import Path
 import pytest
-from src.config import AppConfig, load_config, ROOT_DIR
+from src.config import (
+    FORBIDDEN_CREDENTIAL_KEYS,
+    VALID_LOG_FORMATS,
+    VALID_LOG_LEVELS,
+    AppConfig,
+    check_forbidden_credentials,
+    load_config,
+    ROOT_DIR,
+)
+from src.telegram_notifier import TelegramConfig, TelegramRetryConfig
 
 
 def test_default_config_loads_safely():
@@ -153,6 +162,7 @@ def test_env_example_matches_config_keys():
     expected_keys = [
         "APP_ENV",
         "LOG_LEVEL",
+        "LOG_FORMAT",
         "BINANCE_PUBLIC_BASE_URL",
         "BINANCE_REQUEST_TIMEOUT_SECONDS",
         "DEFAULT_SYMBOLS",
@@ -174,3 +184,171 @@ def test_env_example_matches_config_keys():
     forbidden_tokens = ["api_secret=", "private_key=", "password=", "secret_key="]
     for token in forbidden_tokens:
         assert token not in content.lower(), f"Potential secret leak detected in .env.example: {token}"
+
+
+def test_forbidden_binance_api_key_raises_error(monkeypatch):
+    """Ensure startup safety check blocks BINANCE_API_KEY in environment."""
+    monkeypatch.setenv("BINANCE_API_KEY", "prohibited_binance_key_123")
+    with pytest.raises(
+        ValueError,
+        match="Safety Violation: Forbidden private credential 'BINANCE_API_KEY'",
+    ):
+        load_config()
+
+
+def test_forbidden_binance_api_secret_raises_error(monkeypatch):
+    """Ensure startup safety check blocks BINANCE_API_SECRET in environment."""
+    monkeypatch.setenv("BINANCE_API_SECRET", "prohibited_binance_secret_456")
+    with pytest.raises(
+        ValueError,
+        match="Safety Violation: Forbidden private credential 'BINANCE_API_SECRET'",
+    ):
+        load_config()
+
+
+def test_forbidden_credentials_with_explicit_env_mapping():
+    """Ensure forbidden credentials check operates on custom env mappings without mutating os.environ."""
+    # check_forbidden_credentials with prohibited keys
+    with pytest.raises(
+        ValueError,
+        match="Safety Violation: Forbidden private credential 'BINANCE_API_KEY'",
+    ):
+        check_forbidden_credentials({"BINANCE_API_KEY": "some_key"})
+
+    with pytest.raises(
+        ValueError,
+        match="Safety Violation: Forbidden private credential 'BINANCE_API_SECRET'",
+    ):
+        check_forbidden_credentials({"BINANCE_API_SECRET": "some_secret"})
+
+    # load_config with custom env mapping
+    with pytest.raises(
+        ValueError,
+        match="Safety Violation: Forbidden private credential 'BINANCE_API_KEY'",
+    ):
+        load_config(env={"BINANCE_API_KEY": "some_key"})
+
+
+def test_forbidden_credentials_empty_or_whitespace_ignored(monkeypatch):
+    """Empty or whitespace-only forbidden credential entries are treated as unset."""
+    monkeypatch.setenv("BINANCE_API_KEY", "")
+    monkeypatch.setenv("BINANCE_API_SECRET", "   ")
+    # Must succeed without error
+    cfg = load_config()
+    assert cfg.paper_trading_enabled is True
+
+    # Test explicit env mapping as well
+    check_forbidden_credentials({"BINANCE_API_KEY": "", "BINANCE_API_SECRET": "   "})
+
+
+@pytest.mark.parametrize("log_level", ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"])
+def test_valid_log_levels_accepted(monkeypatch, log_level):
+    """Standard Python logging levels are accepted and normalized."""
+    monkeypatch.setenv("LOG_LEVEL", log_level.lower())
+    cfg = load_config()
+    assert cfg.log_level == log_level
+
+
+@pytest.mark.parametrize("invalid_level", ["TRACE", "VERBOSE", "FATAL", "OFF", ""])
+def test_invalid_log_levels_rejected(monkeypatch, invalid_level):
+    """Invalid log levels fail validation."""
+    monkeypatch.setenv("LOG_LEVEL", invalid_level)
+    with pytest.raises(ValueError, match="Invalid LOG_LEVEL"):
+        load_config()
+
+
+@pytest.mark.parametrize("log_format", ["console", "json"])
+def test_valid_log_formats_accepted(monkeypatch, log_format):
+    """Supported log formats (console, json) are accepted."""
+    monkeypatch.setenv("LOG_FORMAT", log_format.upper())
+    cfg = load_config()
+    assert cfg.log_format == log_format
+
+
+@pytest.mark.parametrize("invalid_format", ["yaml", "xml", "text", "binary", ""])
+def test_invalid_log_formats_rejected(monkeypatch, invalid_format):
+    """Unsupported log formats fail validation."""
+    monkeypatch.setenv("LOG_FORMAT", invalid_format)
+    with pytest.raises(ValueError, match="Invalid LOG_FORMAT"):
+        load_config()
+
+
+def test_app_config_to_dict_and_to_safe_dict():
+    """Verify AppConfig to_dict and to_safe_dict return accurate configuration dictionaries."""
+    cfg = AppConfig()
+    d = cfg.to_dict()
+    sd = cfg.to_safe_dict()
+
+    assert isinstance(d, dict)
+    assert isinstance(sd, dict)
+    assert d == sd
+    assert d["app_env"] == "development"
+    assert d["log_level"] == "INFO"
+    assert d["log_format"] == "console"
+    assert d["paper_trading_enabled"] is True
+    assert d["default_symbols"] == ["BTCUSDT", "ETHUSDT"]
+
+
+def test_app_config_from_env_mapping():
+    """Verify AppConfig.from_env instantiates correctly from custom dictionary without os.environ."""
+    custom_env = {
+        "APP_ENV": "staging",
+        "LOG_LEVEL": "warning",
+        "LOG_FORMAT": "json",
+        "DEFAULT_SYMBOLS": "BNBUSDT",
+        "INITIAL_PAPER_BALANCE": "25000",
+    }
+    cfg = AppConfig.from_env(custom_env)
+    assert cfg.app_env == "staging"
+    assert cfg.log_level == "WARNING"
+    assert cfg.log_format == "json"
+    assert cfg.default_symbols == ("BNBUSDT",)
+    assert cfg.initial_paper_balance == 25000.0
+
+
+def test_telegram_config_to_safe_dict_redaction():
+    """Verify TelegramConfig to_safe_dict redacts bot_token while preserving other attributes."""
+    retry_cfg = TelegramRetryConfig(max_attempts=4, base_delay_seconds=2.0)
+    telegram_cfg = TelegramConfig(
+        enabled=True,
+        bot_token="123456789:ABCdefGHIjklMNOpqrsTUVwxyz_123456",
+        chat_id="987654321",
+        timeout_seconds=15.0,
+        retry_config=retry_cfg,
+    )
+
+    raw_dict = telegram_cfg.to_dict()
+    assert raw_dict["bot_token"] == "123456789:ABCdefGHIjklMNOpqrsTUVwxyz_123456"
+    assert raw_dict["chat_id"] == "987654321"
+    assert raw_dict["retry_config"]["max_attempts"] == 4
+
+    safe_dict = telegram_cfg.to_safe_dict()
+    assert safe_dict["bot_token"] == "[REDACTED]"
+    assert safe_dict["chat_id"] == "987654321"
+    assert safe_dict["timeout_seconds"] == 15.0
+    assert safe_dict["retry_config"]["max_attempts"] == 4
+
+    # Confirm bot token is not present in safe_dict
+    assert "123456789:ABCdefGHIjklMNOpqrsTUVwxyz_123456" not in str(safe_dict)
+
+    # Confirm repr also masks bot_token
+    assert "123456789:ABCdefGHIjklMNOpqrsTUVwxyz_123456" not in repr(telegram_cfg)
+    assert "[REDACTED]" in repr(telegram_cfg)
+
+
+def test_app_config_scanner_state_file_path(monkeypatch):
+    """Verify AppConfig parses and validates SCANNER_STATE_FILE_PATH."""
+    # 1. Default is None
+    cfg_default = AppConfig()
+    assert cfg_default.scanner_state_file_path is None
+    assert cfg_default.to_dict()["scanner_state_file_path"] is None
+
+    # 2. Configured from environment
+    monkeypatch.setenv("SCANNER_STATE_FILE_PATH", "data/custom_state.json")
+    cfg = load_config()
+    assert cfg.scanner_state_file_path == "data/custom_state.json"
+    assert cfg.to_dict()["scanner_state_file_path"] == "data/custom_state.json"
+
+    # 3. Custom env mapping
+    cfg_custom = AppConfig.from_env({"SCANNER_STATE_FILE_PATH": "state.json"})
+    assert cfg_custom.scanner_state_file_path == "state.json"

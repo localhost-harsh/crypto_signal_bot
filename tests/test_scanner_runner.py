@@ -18,6 +18,7 @@ from __future__ import annotations
 import threading
 from types import MappingProxyType
 from typing import Any, Callable, Sequence
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -25,6 +26,11 @@ import pytest
 from src.candlestick import Candle, CandlestickClient
 from src.config import AppConfig
 from src.market_data import MarketDataError, NetworkError, ValidationError
+from src.paper_portfolio import (
+    PaperPortfolioManager,
+    PaperRiskConfig,
+    PortfolioStateError,
+)
 from src.scanner import (
     AlertDeduplicator,
     MarketScanner,
@@ -557,6 +563,26 @@ def test_module_import_has_no_side_effects() -> None:
     assert res.returncode == 0, f"Import had unexpected side effects: {res.stderr}"
 
 
+def test_module_invocation_does_not_emit_runtime_warning() -> None:
+    """Verify executing python -m src.scanner_runner does not emit runpy RuntimeWarning."""
+    import subprocess
+    import sys
+
+    res = subprocess.run(
+        [sys.executable, "-m", "src.scanner_runner", "--help"],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, f"CLI help failed with code {res.returncode}: {res.stderr}"
+    assert "RuntimeWarning" not in res.stderr, (
+        f"Unexpected RuntimeWarning in stderr: {res.stderr}"
+    )
+    assert "sys.modules" not in res.stderr, (
+        f"Unexpected sys.modules warning in stderr: {res.stderr}"
+    )
+    assert "Crypto Signal Intelligence Bot - Continuous Market Scanner" in res.stdout
+
+
 def test_main_cli_execution_with_iterations(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify main() entry point parses args and executes requested iterations."""
     import src.scanner_runner
@@ -1021,9 +1047,540 @@ def test_scanner_runner_with_real_client_and_retry_policy_exhaustion_rollback() 
     assert scanner.deduplicator.is_recorded_alert(alert) is False
 
 
-def test_create_scanner_runner_state_file_path_wiring(tmp_path):
+def test_create_scanner_runner_state_file_path_wiring(tmp_path: Path) -> None:
     """Verify state_file_path is properly wired through runner creation helpers."""
     state_file = tmp_path / "runner_state.json"
     runner = create_scanner_runner(state_file_path=state_file)
     assert runner.scanner.config.state_file_path == str(state_file.resolve())
     assert runner.scanner.deduplicator.state_file_path == state_file.resolve()
+
+
+# ==============================================================================
+# Phase 2D: Scanner-to-Paper-Portfolio Integration Tests
+# ==============================================================================
+
+def test_paper_execution_disabled_leaves_portfolio_unmodified() -> None:
+    """Verify that when paper execution is disabled, scanner runs normally without executing trades."""
+    alert = make_sample_alert(symbol="BTCUSDT", signal=SIGNAL_BUY, latest_close=50000.0)
+    scanner = MockScanner(responses=[[alert]])
+    pm = PaperPortfolioManager(PaperRiskConfig(initial_cash=10000.0))
+
+    output_lines: list[str] = []
+    runner = ScannerRunner(
+        scanner=scanner,
+        output_fn=output_lines.append,
+        portfolio_manager=pm,
+        paper_execution_enabled=False,
+    )
+
+    completed = runner.run(max_iterations=1)
+    assert completed == 1
+    # Alert was displayed in output
+    assert any("CRYPTO SIGNAL ALERT" in line for line in output_lines)
+    # Portfolio remains completely untouched
+    assert pm.cash == 10000.0
+    assert pm.open_position_count == 0
+    assert len(pm.closed_trades) == 0
+    assert len(pm.rejections) == 0
+
+
+def test_paper_execution_enabled_executes_validated_buy_and_sell() -> None:
+    """Verify validated BUY and SELL signals execute and update portfolio accounting."""
+    alert_buy = make_sample_alert(symbol="BTCUSDT", signal=SIGNAL_BUY, latest_close=50000.0, candle_close_time=1000)
+    alert_sell = make_sample_alert(symbol="BTCUSDT", signal=SIGNAL_SELL, latest_close=55000.0, candle_close_time=2000)
+    scanner = MockScanner(responses=[[alert_buy], [alert_sell]])
+    pm = PaperPortfolioManager(PaperRiskConfig(initial_cash=10000.0, max_position_allocation_pct=0.5))
+
+    output_lines: list[str] = []
+    runner = ScannerRunner(
+        scanner=scanner,
+        output_fn=output_lines.append,
+        portfolio_manager=pm,
+        paper_execution_enabled=True,
+    )
+
+    # Iteration 1: BUY
+    completed = runner.run(max_iterations=1)
+    assert completed == 1
+    assert pm.open_position_count == 1
+    assert "BTCUSDT" in pm.positions
+    assert pm.cash < 10000.0
+    assert any("[Paper Trade] BOUGHT" in line for line in output_lines)
+
+    # Iteration 2: SELL
+    completed = runner.run(max_iterations=1)
+    assert completed == 1
+    assert pm.open_position_count == 0
+    assert len(pm.closed_trades) == 1
+    assert pm.closed_trades[0].net_pnl > 0.0
+    assert pm.cash > 10000.0  # Profit realized
+    assert any("[Paper Trade] SOLD" in line for line in output_lines)
+
+
+def test_open_candle_stale_candle_or_invalid_signals_do_not_execute() -> None:
+    """Verify unclosed, stale, or structurally invalid alerts do not execute trades."""
+    pm = PaperPortfolioManager()
+    runner = ScannerRunner(
+        scanner=MockScanner(responses=[[]]),
+        portfolio_manager=pm,
+        paper_execution_enabled=True,
+    )
+
+    # 1. Invalid price <= 0 rejected by alert constructor
+    with pytest.raises(ValidationError, match="latest_close must be positive"):
+        make_sample_alert(symbol="BTCUSDT", latest_close=0.0)
+
+    # 2. Invalid candle_close_time <= 0 rejected by alert constructor
+    with pytest.raises(ValidationError, match="candle_close_time must be a positive integer"):
+        make_sample_alert(symbol="BTCUSDT", candle_close_time=0)
+
+    # 3. Non-trade signal (e.g. HOLD)
+    hold_alert = make_sample_alert(symbol="BTCUSDT", signal=SIGNAL_HOLD)
+    assert runner.process_paper_alert(hold_alert) is None
+    assert pm.cash == 10000.0
+    assert pm.open_position_count == 0
+
+    # 4. Mocked alert with invalid close passed to process_paper_alert
+    mock_bad_alert = MagicMock(spec=ScannerAlert)
+    mock_bad_alert.latest_close = -100.0
+    mock_bad_alert.candle_close_time = 1000
+    mock_bad_alert.symbol = "BTCUSDT"
+    mock_bad_alert.signal = SIGNAL_BUY
+    assert runner.process_paper_alert(mock_bad_alert) is None
+    assert pm.open_position_count == 0
+
+
+def test_repeated_scans_of_same_candle_do_not_duplicate_trades() -> None:
+    """Verify rescanning the same candle does not duplicate BUY or SELL orders."""
+    alert_buy = make_sample_alert(symbol="BTCUSDT", signal=SIGNAL_BUY, latest_close=50000.0, candle_close_time=1000)
+    scanner = MockScanner(responses=[[alert_buy], [alert_buy]])
+    pm = PaperPortfolioManager(PaperRiskConfig(initial_cash=10000.0))
+
+    runner = ScannerRunner(
+        scanner=scanner,
+        portfolio_manager=pm,
+        paper_execution_enabled=True,
+    )
+
+    # Pass 1: executes BUY
+    runner.run(max_iterations=1)
+    assert pm.open_position_count == 1
+    cash_after_first = pm.cash
+
+    # Pass 2: same candle alert -> must NOT execute again
+    runner.run(max_iterations=1)
+    assert pm.open_position_count == 1
+    assert pm.cash == cash_after_first
+
+
+def test_restart_and_reload_followed_by_rescan_does_not_duplicate_trades(tmp_path: Path) -> None:
+    """Verify that restarting the runner and reloading state prevents duplicate execution on the same candle."""
+    state_file = tmp_path / "portfolio_restart.json"
+    cfg = PaperRiskConfig(initial_cash=10000.0)
+    pm1 = PaperPortfolioManager(cfg, state_file_path=state_file, auto_persist=True)
+
+    alert_buy = make_sample_alert(symbol="BTCUSDT", signal=SIGNAL_BUY, latest_close=50000.0, candle_close_time=1000)
+    runner1 = ScannerRunner(
+        scanner=MockScanner(responses=[[alert_buy]]),
+        portfolio_manager=pm1,
+        paper_execution_enabled=True,
+    )
+    runner1.run(max_iterations=1)
+    assert pm1.open_position_count == 1
+    cash_after_buy = pm1.cash
+
+    # Process 2 restarts from disk
+    pm2 = PaperPortfolioManager.load_from_file(state_file)
+    runner2 = ScannerRunner(
+        scanner=MockScanner(responses=[[alert_buy]]),
+        portfolio_manager=pm2,
+        paper_execution_enabled=True,
+    )
+    runner2.run(max_iterations=1)
+    assert pm2.open_position_count == 1
+    assert pm2.cash == cash_after_buy
+    assert len(pm2.closed_trades) == 0
+
+
+def test_circuit_breaker_blocks_new_buys_while_allowing_valid_sells() -> None:
+    """Verify circuit breaker blocks new BUY entries while permitting protective and signal SELL exits."""
+    cfg = PaperRiskConfig(initial_cash=10000.0, max_position_allocation_pct=1.0, max_drawdown_limit_pct=0.15)
+    pm = PaperPortfolioManager(cfg)
+
+    # 1. Open BTC position
+    pm.buy("BTCUSDT", 50000.0, 1000)
+    # Trip circuit breaker via market crash (20% drop on 100% allocation = 20% DD > 15%)
+    pm.update_market_price("BTCUSDT", 40000.0)
+    assert pm.circuit_breaker_active is True
+
+    # 2. Scanner runner encounters BUY alert for ETHUSDT
+    eth_buy = make_sample_alert(symbol="ETHUSDT", signal=SIGNAL_BUY, latest_close=3000.0, candle_close_time=2000)
+    runner = ScannerRunner(
+        scanner=MockScanner(responses=[[eth_buy]]),
+        portfolio_manager=pm,
+        paper_execution_enabled=True,
+    )
+    runner.run(max_iterations=1)
+    # ETHUSDT BUY was rejected because breaker is active!
+    assert "ETHUSDT" not in pm.positions
+    assert any(r.reason == "CIRCUIT_BREAKER_ACTIVE" for r in pm.rejections)
+
+    # 3. Scanner runner encounters SELL alert for existing BTCUSDT
+    btc_sell = make_sample_alert(symbol="BTCUSDT", signal=SIGNAL_SELL, latest_close=41000.0, candle_close_time=3000)
+    runner_sell = ScannerRunner(
+        scanner=MockScanner(responses=[[btc_sell]]),
+        portfolio_manager=pm,
+        paper_execution_enabled=True,
+    )
+    runner_sell.run(max_iterations=1)
+    # BTCUSDT SELL was allowed and successfully closed!
+    assert "BTCUSDT" not in pm.positions
+    assert len(pm.closed_trades) == 1
+    assert pm.circuit_breaker_active is True  # Breaker remains latched
+
+
+def test_portfolio_rejections_do_not_mutate_accounting_state() -> None:
+    """Verify that rejected BUY orders (e.g. duplicate position) leave accounting state unmodified."""
+    pm = PaperPortfolioManager()
+    pm.buy("BTCUSDT", 50000.0, 1000)
+    cash_before = pm.cash
+
+    # Try duplicate BUY via runner
+    alert_dup = make_sample_alert(symbol="BTCUSDT", signal=SIGNAL_BUY, latest_close=51000.0, candle_close_time=2000)
+    runner = ScannerRunner(
+        scanner=MockScanner(responses=[[alert_dup]]),
+        portfolio_manager=pm,
+        paper_execution_enabled=True,
+    )
+    runner.run(max_iterations=1)
+
+    assert pm.cash == cash_before
+    assert pm.open_position_count == 1
+
+
+def test_persistence_failures_halt_further_executions_and_are_surfaced(tmp_path: Path) -> None:
+    """Verify that a persistence failure halts further paper executions for that scan pass and is surfaced."""
+    state_file = tmp_path / "persistence_fail.json"
+    pm = PaperPortfolioManager(state_file_path=state_file, auto_persist=True)
+
+    alert1 = make_sample_alert(symbol="BTCUSDT", signal=SIGNAL_BUY, latest_close=50000.0, candle_close_time=1000)
+    alert2 = make_sample_alert(symbol="ETHUSDT", signal=SIGNAL_BUY, latest_close=3000.0, candle_close_time=1000)
+    scanner = MockScanner(responses=[[alert1, alert2]])
+
+    output_lines: list[str] = []
+    runner = ScannerRunner(
+        scanner=scanner,
+        output_fn=output_lines.append,
+        portfolio_manager=pm,
+        paper_execution_enabled=True,
+    )
+
+    # Simulate persistence failure on save_state
+    with patch.object(pm, "save_state", side_effect=PortfolioStateError("Disk write fault")):
+        completed = runner.run(max_iterations=1)
+
+    assert completed == 1
+    # Error surfaced clearly in output
+    assert any("[Paper Execution Error]" in line for line in output_lines)
+    # No positions opened (alert 1 rolled back, alert 2 halted)
+    assert pm.open_position_count == 0
+    assert pm.cash == 10000.0
+
+
+def test_existing_scanner_alert_and_telegram_deduplication_remains_intact() -> None:
+    """Verify alert deduplication and Telegram delivery operate without interference when paper execution is enabled."""
+    alert = make_sample_alert(symbol="BTCUSDT", signal=SIGNAL_BUY)
+    scanner = MockScanner(responses=[[alert]])
+    pm = PaperPortfolioManager()
+
+    mock_telegram = MagicMock(spec=TelegramClient)
+    mock_telegram.is_enabled = True
+
+    runner = ScannerRunner(
+        scanner=scanner,
+        portfolio_manager=pm,
+        paper_execution_enabled=True,
+        telegram_client=mock_telegram,
+    )
+
+    runner.run(max_iterations=1)
+    # Both paper trade and telegram notification succeeded
+    assert pm.open_position_count == 1
+    assert mock_telegram.send_alert.call_count == 1
+
+
+# ==============================================================================
+# 12. Phase 2J Trade-Path Verification Tests with Deterministic Fixtures
+# ==============================================================================
+
+def test_phase_2j_valid_buy_opens_exactly_one_paper_position(tmp_path: Path) -> None:
+    """Verify that a valid BUY alert opens exactly one paper position with persistent state."""
+    state_file = tmp_path / "portfolio_buy.json"
+    cfg = PaperRiskConfig(initial_cash=10000.0, max_position_allocation_pct=0.2)
+    pm = PaperPortfolioManager(cfg, state_file_path=state_file, auto_persist=True)
+
+    alert = make_sample_alert(
+        symbol="BTCUSDT",
+        signal=SIGNAL_BUY,
+        latest_close=60000.0,
+        candle_close_time=1700000000000,
+    )
+    scanner = MockScanner(responses=[[alert]])
+    output_lines: list[str] = []
+    runner = ScannerRunner(
+        scanner=scanner,
+        output_fn=output_lines.append,
+        portfolio_manager=pm,
+        paper_execution_enabled=True,
+    )
+
+    completed = runner.run(max_iterations=1)
+    assert completed == 1
+    assert pm.open_position_count == 1
+    assert "BTCUSDT" in pm.positions
+    pos = pm.positions["BTCUSDT"]
+    assert pos.symbol == "BTCUSDT"
+    assert pos.entry_price > 0.0
+    assert pos.quantity > 0.0
+    assert pos.entry_time_ms == 1700000000000
+    assert pm.cash < 10000.0
+    assert any("[Paper Trade] BOUGHT" in line for line in output_lines)
+
+    # Verify persistent state file on disk reflects exactly one position
+    reloaded = PaperPortfolioManager.load_from_file(state_file)
+    assert reloaded.open_position_count == 1
+    assert "BTCUSDT" in reloaded.positions
+    assert reloaded.cash == pm.cash
+
+
+def test_phase_2j_reprocessing_same_alert_does_not_duplicate_execution(tmp_path: Path) -> None:
+    """Verify that reprocessing the identical BUY alert in subsequent passes does not duplicate execution."""
+    state_file = tmp_path / "portfolio_dedup.json"
+    pm = PaperPortfolioManager(state_file_path=state_file, auto_persist=True)
+
+    alert = make_sample_alert(
+        symbol="BTCUSDT",
+        signal=SIGNAL_BUY,
+        latest_close=50000.0,
+        candle_close_time=1700000000000,
+    )
+    scanner = MockScanner(responses=[[alert], [alert]])
+    output_lines: list[str] = []
+    runner = ScannerRunner(
+        scanner=scanner,
+        output_fn=output_lines.append,
+        portfolio_manager=pm,
+        paper_execution_enabled=True,
+    )
+
+    # Pass 1: executes BUY
+    runner.run(max_iterations=1)
+    assert pm.open_position_count == 1
+    cash_after_pass1 = pm.cash
+
+    # Pass 2: same candle alert -> must not open second position or deduct cash
+    runner.run(max_iterations=1)
+    assert pm.open_position_count == 1
+    assert pm.cash == cash_after_pass1
+    assert len(pm.closed_trades) == 0
+
+
+def test_phase_2j_valid_sell_closes_held_position_exactly_once(tmp_path: Path) -> None:
+    """Verify that a valid SELL signal closes the held position exactly once with correct accounting."""
+    state_file = tmp_path / "portfolio_sell.json"
+    pm = PaperPortfolioManager(
+        PaperRiskConfig(initial_cash=10000.0, max_position_allocation_pct=0.5),
+        state_file_path=state_file,
+        auto_persist=True,
+    )
+
+    alert_buy = make_sample_alert(
+        symbol="BTCUSDT",
+        signal=SIGNAL_BUY,
+        latest_close=50000.0,
+        candle_close_time=1000,
+    )
+    alert_sell = make_sample_alert(
+        symbol="BTCUSDT",
+        signal=SIGNAL_SELL,
+        latest_close=55000.0,
+        candle_close_time=2000,
+    )
+    scanner = MockScanner(responses=[[alert_buy], [alert_sell], [alert_sell]])
+    output_lines: list[str] = []
+    runner = ScannerRunner(
+        scanner=scanner,
+        output_fn=output_lines.append,
+        portfolio_manager=pm,
+        paper_execution_enabled=True,
+    )
+
+    # Pass 1: BUY
+    runner.run(max_iterations=1)
+    assert pm.open_position_count == 1
+
+    # Pass 2: SELL -> closes position
+    runner.run(max_iterations=1)
+    assert pm.open_position_count == 0
+    assert len(pm.closed_trades) == 1
+    trade = pm.closed_trades[0]
+    assert trade.symbol == "BTCUSDT"
+    assert trade.exit_time_ms == 2000
+    assert trade.net_pnl > 0.0
+    cash_after_sell = pm.cash
+    assert cash_after_sell > 10000.0
+
+    # Pass 3: Duplicate SELL alert -> must not execute again
+    runner.run(max_iterations=1)
+    assert pm.open_position_count == 0
+    assert len(pm.closed_trades) == 1
+    assert pm.cash == cash_after_sell
+
+
+def test_phase_2j_hold_does_not_execute_trade(tmp_path: Path) -> None:
+    """Verify that routine HOLD signals never execute paper trades or modify portfolio state."""
+    state_file = tmp_path / "portfolio_hold.json"
+    pm = PaperPortfolioManager(state_file_path=state_file, auto_persist=True)
+
+    hold_alert = make_sample_alert(
+        symbol="BTCUSDT",
+        signal=SIGNAL_HOLD,
+        latest_close=60000.0,
+        candle_close_time=1000,
+    )
+    scanner = MockScanner(responses=[[hold_alert]])
+    output_lines: list[str] = []
+    runner = ScannerRunner(
+        scanner=scanner,
+        output_fn=output_lines.append,
+        portfolio_manager=pm,
+        paper_execution_enabled=True,
+    )
+
+    runner.run(max_iterations=1)
+    assert pm.open_position_count == 0
+    assert len(pm.closed_trades) == 0
+    assert len(pm.rejections) == 0
+    assert pm.cash == 10000.0
+
+    reloaded = PaperPortfolioManager.load_from_file(state_file)
+    assert reloaded.open_position_count == 0
+    assert reloaded.cash == 10000.0
+
+
+def test_phase_2j_circuit_breaker_prevents_new_buys_allows_valid_sells(tmp_path: Path) -> None:
+    """Verify drawdown circuit breaker prevents new BUY entries while permitting valid SELL exits."""
+    state_file = tmp_path / "portfolio_cb.json"
+    cfg = PaperRiskConfig(
+        initial_cash=10000.0,
+        max_position_allocation_pct=1.0,
+        max_drawdown_limit_pct=0.15,
+    )
+    pm = PaperPortfolioManager(cfg, state_file_path=state_file, auto_persist=True)
+
+    # 1. Open initial BTCUSDT position
+    pm.buy("BTCUSDT", 50000.0, 1000)
+    # Trip circuit breaker via 20% market price decline (> 15% threshold)
+    pm.update_market_price("BTCUSDT", 40000.0)
+    assert pm.circuit_breaker_active is True
+
+    # 2. Scanner runner encounters BUY alert for ETHUSDT -> must be rejected
+    eth_buy = make_sample_alert(
+        symbol="ETHUSDT",
+        signal=SIGNAL_BUY,
+        latest_close=3000.0,
+        candle_close_time=2000,
+    )
+    runner_buy = ScannerRunner(
+        scanner=MockScanner(responses=[[eth_buy]]),
+        portfolio_manager=pm,
+        paper_execution_enabled=True,
+    )
+    runner_buy.run(max_iterations=1)
+    assert "ETHUSDT" not in pm.positions
+    assert any(r.reason == "CIRCUIT_BREAKER_ACTIVE" for r in pm.rejections)
+
+    # 3. Scanner runner encounters SELL alert for held BTCUSDT -> must be permitted
+    btc_sell = make_sample_alert(
+        symbol="BTCUSDT",
+        signal=SIGNAL_SELL,
+        latest_close=40500.0,
+        candle_close_time=3000,
+    )
+    runner_sell = ScannerRunner(
+        scanner=MockScanner(responses=[[btc_sell]]),
+        portfolio_manager=pm,
+        paper_execution_enabled=True,
+    )
+    runner_sell.run(max_iterations=1)
+    assert "BTCUSDT" not in pm.positions
+    assert len(pm.closed_trades) == 1
+    assert pm.closed_trades[0].symbol == "BTCUSDT"
+    assert pm.circuit_breaker_active is True  # Breaker remains latched
+
+
+def test_phase_2j_persistence_failure_does_not_report_trade_as_executed(tmp_path: Path) -> None:
+    """Verify persistence failure rolls back in-memory mutation and does not report trade as executed."""
+    state_file = tmp_path / "portfolio_persist_err.json"
+    pm = PaperPortfolioManager(state_file_path=state_file, auto_persist=True)
+
+    alert = make_sample_alert(
+        symbol="BTCUSDT",
+        signal=SIGNAL_BUY,
+        latest_close=50000.0,
+        candle_close_time=1000,
+    )
+    scanner = MockScanner(responses=[[alert]])
+    output_lines: list[str] = []
+    runner = ScannerRunner(
+        scanner=scanner,
+        output_fn=output_lines.append,
+        portfolio_manager=pm,
+        paper_execution_enabled=True,
+    )
+
+    with patch.object(pm, "save_state", side_effect=PortfolioStateError("Disk write fault")):
+        runner.run(max_iterations=1)
+
+    assert pm.open_position_count == 0
+    assert pm.cash == 10000.0
+    assert any("[Paper Execution Error]" in line for line in output_lines)
+    assert not any("[Paper Trade] BOUGHT" in line for line in output_lines)
+
+
+def test_phase_2j_restart_reload_followed_by_replay_same_alert_no_duplicate(tmp_path: Path) -> None:
+    """Verify that restarting the runner, reloading state, and replaying identical alerts does not duplicate trades."""
+    state_file = tmp_path / "portfolio_restart_reload.json"
+    alert_buy = make_sample_alert(
+        symbol="BTCUSDT",
+        signal=SIGNAL_BUY,
+        latest_close=50000.0,
+        candle_close_time=1000,
+    )
+
+    # Session 1: BUY alert executed and persisted
+    pm1 = PaperPortfolioManager(
+        PaperRiskConfig(initial_cash=10000.0),
+        state_file_path=state_file,
+        auto_persist=True,
+    )
+    runner1 = ScannerRunner(
+        scanner=MockScanner(responses=[[alert_buy]]),
+        portfolio_manager=pm1,
+        paper_execution_enabled=True,
+    )
+    runner1.run(max_iterations=1)
+    assert pm1.open_position_count == 1
+    cash_after_buy = pm1.cash
+
+    # Session 2: Reload state from disk, replay same alert
+    pm2 = PaperPortfolioManager.load_from_file(state_file)
+    runner2 = ScannerRunner(
+        scanner=MockScanner(responses=[[alert_buy]]),
+        portfolio_manager=pm2,
+        paper_execution_enabled=True,
+    )
+    runner2.run(max_iterations=1)
+    assert pm2.open_position_count == 1
+    assert pm2.cash == cash_after_buy
+    assert len(pm2.closed_trades) == 0

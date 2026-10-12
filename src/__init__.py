@@ -3,7 +3,21 @@
 A paper-trading and cryptocurrency market analysis framework.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
 __version__ = "0.1.0"
+
+if TYPE_CHECKING:
+    from src.scanner_runner import (
+        ScannerRunner,
+        SignalShutdownContext,
+        create_scanner_config_from_app_config,
+        create_scanner_runner,
+        format_alert,
+        run_scanner,
+    )
 
 from src.cache import MarketDataCache, MarketDataCacheKey
 from src.candlestick import (
@@ -169,14 +183,36 @@ from src.scanner import (
     ScannerAlert,
     ScannerConfig,
 )
-from src.scanner_runner import (
-    ScannerRunner,
-    SignalShutdownContext,
-    create_scanner_config_from_app_config,
-    create_scanner_runner,
-    format_alert,
-    run_scanner,
-)
+_SCANNER_RUNNER_EXPORTS: frozenset[str] = frozenset({
+    "ScannerRunner",
+    "SignalShutdownContext",
+    "create_scanner_config_from_app_config",
+    "create_scanner_runner",
+    "format_alert",
+    "run_scanner",
+})
+
+
+def __getattr__(name: str) -> Any:
+    """PEP 562 dynamic attribute lookup for deferred scanner runner exports.
+
+    Prevents premature eager import of src.scanner_runner when executing
+    the module as CLI entrypoint (python -m src.scanner_runner), eliminating
+    the Python runpy RuntimeWarning while preserving full backwards compatibility
+    and public exports.
+    """
+    if name in _SCANNER_RUNNER_EXPORTS:
+        from src import scanner_runner as _sr
+
+        val = getattr(_sr, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    """PEP 562 dynamic directory listing including deferred public exports."""
+    return sorted(list(globals().keys()) + list(_SCANNER_RUNNER_EXPORTS))
 from src.health import (
     HealthMonitor,
     HealthSnapshot,
@@ -202,9 +238,39 @@ from src.telegram_notifier import (
     TelegramRetryPolicy,
     TelegramServerError,
     format_telegram_alert,
+    format_trade_setup_alert,
     load_telegram_circuit_breaker_config,
     load_telegram_config,
     load_telegram_retry_config,
+)
+from src.trade_setup import (
+    TradeSetup,
+    create_trade_setup_from_alert,
+)
+from src.telegram_commands import (
+    TelegramCommandContext,
+    TelegramCommandHandler,
+)
+from src.paper_portfolio import (
+    CorruptedStateError,
+    PaperPortfolioManager,
+    PaperPosition,
+    PaperRiskConfig,
+    PaperTradeRecord,
+    PortfolioLockError,
+    PortfolioStateError,
+    StateFileLock,
+    TradeRejectionRecord,
+)
+from src.paper_reporting import (
+    ClosedTradesSummary,
+    OpenPositionReport,
+    PaperPortfolioReport,
+    ReportExportError,
+    format_paper_portfolio_json,
+    format_paper_portfolio_markdown_report,
+    generate_paper_portfolio_report,
+    save_paper_portfolio_report,
 )
 
 __all__ = [
@@ -368,4 +434,26 @@ __all__ = [
     "TelegramCircuitBreakerOpenError",
     "TelegramAPIError",
     "TelegramClient",
+    "PaperRiskConfig",
+    "PaperPosition",
+    "PaperTradeRecord",
+    "TradeRejectionRecord",
+    "PaperPortfolioManager",
+    "PortfolioStateError",
+    "CorruptedStateError",
+    "PortfolioLockError",
+    "StateFileLock",
+    "OpenPositionReport",
+    "ClosedTradesSummary",
+    "PaperPortfolioReport",
+    "ReportExportError",
+    "generate_paper_portfolio_report",
+    "format_paper_portfolio_markdown_report",
+    "format_paper_portfolio_json",
+    "save_paper_portfolio_report",
+    "TradeSetup",
+    "create_trade_setup_from_alert",
+    "format_trade_setup_alert",
+    "TelegramCommandContext",
+    "TelegramCommandHandler",
 ]

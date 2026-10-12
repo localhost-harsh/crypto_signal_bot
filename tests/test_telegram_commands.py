@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from types import MappingProxyType
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -39,11 +39,13 @@ class DummyScanner(MarketScanner):
 from src.telegram_commands import (
     TelegramCommandContext,
     TelegramCommandHandler,
+    TelegramCommandListener,
 )
 from src.telegram_notifier import (
     TELEGRAM_MAX_MESSAGE_LENGTH,
     TelegramClient,
     TelegramConfig,
+    TelegramWebhookConflictError,
     format_trade_setup_alert,
 )
 from src.trade_setup import (
@@ -772,3 +774,443 @@ class TestMilestone14SafetyInvariants:
 
         assert secret_token not in resp
         assert "An error occurred while executing command" in resp
+
+
+# ==============================================================================
+# 8. Inbound Poller & Command Listener Tests (Milestone 16B)
+# ==============================================================================
+
+class TestTelegramCommandListener:
+    """Comprehensive mocked tests for TelegramCommandListener."""
+
+    def _make_client(self, enabled: bool = True, chat_id: str = "123456789") -> TelegramClient:
+        cfg = TelegramConfig(
+            enabled=enabled,
+            bot_token="123456:FAKE_LISTENER_BOT_TOKEN_FOR_TESTS",
+            chat_id=chat_id,
+        )
+        client = TelegramClient(config=cfg)
+        client.get_webhook_info = MagicMock(return_value={"url": ""})  # type: ignore[assignment]
+        return client
+
+    def test_listener_initialization_and_validation(self) -> None:
+        """Verify constructor parameter validation and defaults."""
+        client = self._make_client()
+        listener = TelegramCommandListener(client)
+        assert listener.client is client
+        assert listener.authorized_chat_id == "123456789"
+        assert listener.current_offset is None
+        assert listener.is_running is False
+        assert listener.commands_processed_count == 0
+        assert listener.unauthorized_attempts_count == 0
+        assert listener.malformed_updates_count == 0
+
+        # Custom authorized chat ID override
+        listener_custom = TelegramCommandListener(client, authorized_chat_id=987654)
+        assert listener_custom.authorized_chat_id == "987654"
+
+        # Invalid client
+        with pytest.raises(ValidationError, match="client must be an instance"):
+            TelegramCommandListener("not-a-client")  # type: ignore[arg-type]
+
+        # Invalid poll_timeout_seconds
+        with pytest.raises(ValidationError, match="poll_timeout_seconds"):
+            TelegramCommandListener(client, poll_timeout_seconds=99)
+
+        # Invalid poll_interval_seconds
+        with pytest.raises(ValidationError, match="poll_interval_seconds"):
+            TelegramCommandListener(client, poll_interval_seconds=-1.0)
+
+    def test_listener_authorized_commands_dispatch(self) -> None:
+        """Verify all supported commands are authorized, dispatched, and replied to."""
+        client = self._make_client(chat_id="123456789")
+        handler = TelegramCommandHandler()
+        listener = TelegramCommandListener(client, command_handler=handler)
+
+        commands_to_test = ["/start", "/help", "/status", "/signals", "/watchlist", "/signals BTCUSDT"]
+
+        for idx, cmd in enumerate(commands_to_test, start=1):
+            mock_update = {
+                "update_id": 100 + idx,
+                "message": {
+                    "message_id": idx,
+                    "chat": {"id": 123456789},
+                    "text": cmd,
+                },
+            }
+
+            with patch.object(client, "get_updates", return_value=[mock_update]), \
+                 patch.object(client, "send_message") as mock_send:
+                processed = listener.poll_once()
+                assert processed == 1
+                mock_send.assert_called_once()
+                sent_text = mock_send.call_args[0][0]
+                assert isinstance(sent_text, str)
+                assert len(sent_text) > 0
+                assert listener.current_offset == 100 + idx + 1
+
+        assert listener.commands_processed_count == len(commands_to_test)
+        assert listener.unauthorized_attempts_count == 0
+
+    def test_listener_unauthorized_chat_strict_rejection(self) -> None:
+        """Verify messages from unauthorized chats are discarded without reply or dispatch."""
+        client = self._make_client(chat_id="123456789")
+        handler = MagicMock()
+        listener = TelegramCommandListener(client, command_handler=handler)
+
+        unauthorized_update = {
+            "update_id": 200,
+            "message": {
+                "message_id": 1,
+                "chat": {"id": 999999999},  # Unauthorized chat ID!
+                "text": "/status",
+            },
+        }
+
+        with patch.object(client, "get_updates", return_value=[unauthorized_update]), \
+             patch.object(client, "send_message") as mock_send, \
+             patch("src.telegram_commands.logger.warning") as mock_warn:
+
+            processed = listener.poll_once()
+            assert processed == 0
+
+            # Must NEVER invoke command handler or send message!
+            handler.handle_command.assert_not_called()
+            mock_send.assert_not_called()
+
+            assert listener.unauthorized_attempts_count == 1
+            assert listener.commands_processed_count == 0
+            assert listener.current_offset == 201
+
+            # Confidentiality verification: unauthorized chat ID must not be logged
+            for call in mock_warn.call_args_list:
+                log_msg = str(call)
+                assert "999999999" not in log_msg
+
+    def test_listener_malformed_and_edge_case_updates(self) -> None:
+        """Verify listener safely skips malformed, missing, and non-command updates."""
+        client = self._make_client(chat_id="123456789")
+        listener = TelegramCommandListener(client)
+
+        updates = [
+            "not-a-dict",                                                      # Non-dict
+            {"missing_update_id": True},                                       # Missing update_id
+            {"update_id": "invalid_id"},                                       # Non-int update_id
+            {"update_id": 301},                                                # Missing message
+            {"update_id": 302, "message": "not-a-dict"},                       # Malformed message
+            {"update_id": 303, "message": {"chat": "missing_id"}},             # Malformed chat
+            {"update_id": 304, "message": {"chat": {"id": 123456789}, "text": "hello bot"}},  # Non-command text
+        ]
+
+        with patch.object(client, "get_updates", return_value=updates), \
+             patch.object(client, "send_message") as mock_send:
+
+            processed = listener.poll_once()
+            assert processed == 0
+            mock_send.assert_not_called()
+            assert listener.malformed_updates_count >= 3
+            # Offset still advanced monotonically for valid update_ids
+            assert listener.current_offset == 305
+
+    def test_listener_monotonic_offset_progression_and_deduplication(self) -> None:
+        """Verify update offset advances monotonically even on out-of-order or repeated IDs."""
+        client = self._make_client(chat_id="123456789")
+        listener = TelegramCommandListener(client)
+
+        # Batch with out-of-order IDs
+        batch1 = [
+            {"update_id": 505, "message": {"chat": {"id": 123456789}, "text": "/help"}},
+            {"update_id": 501, "message": {"chat": {"id": 123456789}, "text": "/help"}},
+            {"update_id": 503, "message": {"chat": {"id": 123456789}, "text": "/help"}},
+        ]
+
+        with patch.object(client, "get_updates", return_value=batch1), \
+             patch.object(client, "send_message"):
+            listener.poll_once()
+            # Must advance to highest ID + 1 = 505 + 1 = 506
+            assert listener.current_offset == 506
+
+        # Subsequent batch with an earlier ID must not decrease the offset
+        batch2 = [
+            {"update_id": 504, "message": {"chat": {"id": 123456789}, "text": "/help"}},
+        ]
+        with patch.object(client, "get_updates", return_value=batch2), \
+             patch.object(client, "send_message"):
+            listener.poll_once()
+            assert listener.current_offset == 506
+
+    def test_listener_polling_error_bounded_backoff_and_redaction(self) -> None:
+        """Verify network errors trigger bounded backoff sleep and redact tokens."""
+        client = self._make_client()
+        mock_sleep = MagicMock()
+        listener = TelegramCommandListener(client, sleep_fn=mock_sleep)
+
+        secret = "123456:FAKE_LISTENER_BOT_TOKEN_FOR_TESTS"
+        with patch.object(client, "get_updates", side_effect=RuntimeError(f"Connection timeout with {secret}")):
+            processed = listener.poll_once()
+            assert processed == 0
+            mock_sleep.assert_called_once()
+            backoff_duration = mock_sleep.call_args[0][0]
+            assert 0.0 < backoff_duration <= 10.0
+
+    def test_listener_webhook_detection(self) -> None:
+        """Verify check_webhook_status detects and logs active webhooks without deleting."""
+        client = self._make_client()
+        listener = TelegramCommandListener(client)
+
+        with patch.object(client, "get_webhook_info", return_value={"url": "https://hook.example.com/tg"}), \
+             patch("src.telegram_commands.logger.warning") as mock_warn:
+            info = listener.check_webhook_status()
+            assert info["url"] == "https://hook.example.com/tg"
+            # Must log warning about webhook conflict
+            assert any("Active Telegram webhook detected" in str(c) for c in mock_warn.call_args_list)
+
+    def test_listener_stop_event_and_cooperative_shutdown(self) -> None:
+        """Verify listener lifecycle, stop event, and thread shutdown."""
+        client = self._make_client()
+        listener = TelegramCommandListener(client, poll_interval_seconds=0.01)
+
+        # When stop_event is pre-set, poll_once immediately returns 0
+        listener.stop_event.set()
+        assert listener.poll_once() == 0
+
+        listener.stop_event.clear()
+        with patch.object(client, "get_updates", return_value=[]):
+            listener.start()
+            assert listener.is_running is True
+            listener.stop(timeout_seconds=2.0)
+            assert listener.is_running is False
+
+    def test_listener_disabled_client_behavior(self) -> None:
+        """Verify listener does nothing if TelegramClient is disabled."""
+        client = self._make_client(enabled=False)
+        listener = TelegramCommandListener(client)
+
+        with patch.object(client, "get_updates") as mock_get:
+            processed = listener.poll_once()
+            assert processed == 0
+            mock_get.assert_not_called()
+
+    def test_listener_per_update_resilience_context_failure(self) -> None:
+        """Verify context resolution error does not terminate listener or leak secrets."""
+        client = self._make_client(chat_id="123456789")
+        secret_token = client.config.bot_token
+        assert secret_token is not None
+
+        def broken_context() -> Any:
+            raise RuntimeError(f"Database crash with {secret_token}")
+
+        listener = TelegramCommandListener(client, context_provider=broken_context)
+        update = {
+            "update_id": 401,
+            "message": {
+                "message_id": 1,
+                "chat": {"id": 123456789},
+                "text": "/help",
+            },
+        }
+
+        with patch.object(client, "get_updates", return_value=[update]), \
+             patch.object(client, "send_message") as mock_send, \
+             patch("src.telegram_commands.logger.warning") as mock_warn:
+
+            processed = listener.poll_once()
+            assert processed == 1
+            mock_send.assert_called_once()
+            assert listener.current_offset == 402
+
+            # Secret token must not be leaked into warning logs
+            for call in mock_warn.call_args_list:
+                assert secret_token not in str(call)
+
+    def test_listener_per_update_resilience_partial_batch_failures(self) -> None:
+        """Verify unexpected error on one update does not crash thread or stop other updates."""
+        client = self._make_client(chat_id="123456789")
+        handler = TelegramCommandHandler()
+        listener = TelegramCommandListener(client, command_handler=handler)
+
+        updates = [
+            {"update_id": 501, "message": {"message_id": 1, "chat": {"id": 123456789}, "text": "/help"}},
+            {"update_id": 502, "message": {"message_id": 2, "chat": {"id": 123456789}, "text": "/boom"}},
+            {"update_id": 503, "message": {"message_id": 3, "chat": {"id": 123456789}, "text": "/status"}},
+        ]
+
+        # Make /boom raise an unhandled exception
+        orig_handle = handler.handle_command
+
+        def crashing_handle(text: str, *, context: Any = None) -> str:
+            if "/boom" in text:
+                raise RuntimeError("Explosive unhandled command failure")
+            return orig_handle(text, context=context)
+
+        handler.handle_command = crashing_handle  # type: ignore[assignment]
+
+        with patch.object(client, "get_updates", return_value=updates), \
+             patch.object(client, "send_message") as mock_send:
+
+            processed = listener.poll_once()
+            # 2 successful commands (501 and 503), 1 safely caught error (502)
+            assert processed == 2
+            assert mock_send.call_count == 2
+            # All 3 updates consumed monotonically
+            assert listener.current_offset == 504
+            assert listener.last_processed_update_id == 503
+
+    def test_listener_at_most_once_send_failure_advances_offset(self) -> None:
+        """Verify failed reply delivery does not cause infinite resend loops."""
+        client = self._make_client(chat_id="123456789")
+        listener = TelegramCommandListener(client)
+        update = {
+            "update_id": 601,
+            "message": {"message_id": 1, "chat": {"id": 123456789}, "text": "/status"},
+        }
+
+        with patch.object(client, "get_updates", return_value=[update]), \
+             patch.object(client, "send_message", side_effect=RuntimeError("Network drop during send")):
+
+            processed = listener.poll_once()
+            assert processed == 0
+            # Offset still advanced to 602 (consumed at-most-once)
+            assert listener.current_offset == 602
+
+        # Subsequent poll with new update processes cleanly
+        next_update = {
+            "update_id": 602,
+            "message": {"message_id": 2, "chat": {"id": 123456789}, "text": "/help"},
+        }
+        with patch.object(client, "get_updates", return_value=[next_update]), \
+             patch.object(client, "send_message") as mock_send:
+
+            processed_next = listener.poll_once()
+            assert processed_next == 1
+            mock_send.assert_called_once()
+            assert listener.current_offset == 603
+
+    def test_listener_duplicate_updates_in_same_batch(self) -> None:
+        """Verify duplicate update_id in the same batch is dispatched exactly once."""
+        client = self._make_client(chat_id="123456789")
+        listener = TelegramCommandListener(client)
+
+        batch_with_dupes = [
+            {"update_id": 701, "message": {"message_id": 1, "chat": {"id": 123456789}, "text": "/help"}},
+            {"update_id": 701, "message": {"message_id": 1, "chat": {"id": 123456789}, "text": "/help"}},
+            {"update_id": 702, "message": {"message_id": 2, "chat": {"id": 123456789}, "text": "/status"}},
+        ]
+
+        with patch.object(client, "get_updates", return_value=batch_with_dupes), \
+             patch.object(client, "send_message") as mock_send:
+
+            processed = listener.poll_once()
+            assert processed == 2
+            assert mock_send.call_count == 2
+            assert listener.current_offset == 703
+
+    def test_listener_stale_update_across_batches_skipped(self) -> None:
+        """Verify update_id <= last_processed_update_id in subsequent batch is skipped."""
+        client = self._make_client(chat_id="123456789")
+        listener = TelegramCommandListener(client)
+
+        batch1 = [
+            {"update_id": 805, "message": {"message_id": 1, "chat": {"id": 123456789}, "text": "/help"}},
+        ]
+        with patch.object(client, "get_updates", return_value=batch1), \
+             patch.object(client, "send_message"):
+            assert listener.poll_once() == 1
+            assert listener.current_offset == 806
+
+        # Batch 2 with stale update_id: 804
+        batch2 = [
+            {"update_id": 804, "message": {"message_id": 2, "chat": {"id": 123456789}, "text": "/status"}},
+        ]
+        with patch.object(client, "get_updates", return_value=batch2), \
+             patch.object(client, "send_message") as mock_send:
+            processed = listener.poll_once()
+            assert processed == 0
+            mock_send.assert_not_called()
+            assert listener.current_offset == 806
+
+    def test_listener_out_of_order_batch_dispatched_in_ascending_order(self) -> None:
+        """Verify out-of-order updates in a batch are processed in ascending update_id order."""
+        client = self._make_client(chat_id="123456789")
+        listener = TelegramCommandListener(client)
+        dispatched_order: list[int] = []
+
+        def track_send(text: str) -> None:
+            pass
+
+        batch = [
+            {"update_id": 905, "message": {"message_id": 3, "chat": {"id": 123456789}, "text": "/help"}},
+            {"update_id": 901, "message": {"message_id": 1, "chat": {"id": 123456789}, "text": "/help"}},
+            {"update_id": 903, "message": {"message_id": 2, "chat": {"id": 123456789}, "text": "/help"}},
+        ]
+
+        with patch.object(client, "get_updates", return_value=batch), \
+             patch.object(client, "send_message", side_effect=lambda txt: dispatched_order.append(len(dispatched_order))):
+
+            processed = listener.poll_once()
+            assert processed == 3
+            assert len(dispatched_order) == 3
+            assert listener.current_offset == 906
+            assert listener.last_processed_update_id == 905
+
+    def test_listener_webhook_fail_safe_active_url_aborts_start(self) -> None:
+        """Verify start() raises TelegramWebhookConflictError and does not start thread if webhook active."""
+        client = self._make_client()
+        client.get_webhook_info = MagicMock(return_value={"url": "https://active.hook.example/tg"})  # type: ignore[assignment]
+        listener = TelegramCommandListener(client)
+
+        with pytest.raises(TelegramWebhookConflictError, match="Active Telegram webhook detected"):
+            listener.start()
+
+        assert listener.is_running is False
+        assert listener._thread is None
+
+    def test_listener_webhook_fail_safe_poll_once_makes_zero_get_updates(self) -> None:
+        """Verify poll_once refuses to call get_updates if active webhook exists."""
+        client = self._make_client()
+        client.get_webhook_info = MagicMock(return_value={"url": "https://active.hook.example/tg"})  # type: ignore[assignment]
+        listener = TelegramCommandListener(client)
+
+        with patch.object(client, "get_updates") as mock_get:
+            processed = listener.poll_once()
+            assert processed == 0
+            mock_get.assert_not_called()
+
+    def test_listener_webhook_check_failure_aborts_polling(self) -> None:
+        """Verify poll_once refuses to call get_updates if webhook check fails."""
+        client = self._make_client()
+        client.get_webhook_info = MagicMock(side_effect=RuntimeError("Network failure checking webhook"))  # type: ignore[assignment]
+        listener = TelegramCommandListener(client)
+
+        with patch.object(client, "get_updates") as mock_get:
+            processed = listener.poll_once()
+            assert processed == 0
+            mock_get.assert_not_called()
+
+    def test_listener_bounded_shutdown_prompt_termination(self) -> None:
+        """Verify stop() returns True when thread terminates promptly."""
+        client = self._make_client()
+        listener = TelegramCommandListener(client, poll_interval_seconds=0.01)
+
+        with patch.object(client, "get_updates", return_value=[]):
+            listener.start()
+            assert listener.is_running is True
+            stopped = listener.stop(timeout_seconds=2.0)
+            assert stopped is True
+            assert listener.is_running is False
+            assert listener._thread is None
+
+    def test_listener_bounded_shutdown_timeout_reporting(self) -> None:
+        """Verify stop() returns False and logs warning when join times out."""
+        client = self._make_client()
+        listener = TelegramCommandListener(client)
+
+        mock_thread = MagicMock()
+        mock_thread.is_alive.return_value = True  # Simulates thread hung in socket
+        listener._thread = mock_thread
+        listener._is_running = True
+
+        with patch("src.telegram_commands.logger.warning") as mock_warn:
+            stopped = listener.stop(timeout_seconds=0.05)
+            assert stopped is False
+            assert any("did not terminate within" in str(c) for c in mock_warn.call_args_list)

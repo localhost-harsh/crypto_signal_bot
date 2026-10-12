@@ -237,6 +237,7 @@ from src.telegram_notifier import (
     TelegramRetryConfig,
     TelegramRetryPolicy,
     TelegramServerError,
+    TelegramWebhookConflictError,
     format_telegram_alert,
     format_trade_setup_alert,
     load_telegram_circuit_breaker_config,
@@ -250,6 +251,7 @@ from src.trade_setup import (
 from src.telegram_commands import (
     TelegramCommandContext,
     TelegramCommandHandler,
+    TelegramCommandListener,
 )
 from src.paper_portfolio import (
     CorruptedStateError,
@@ -423,6 +425,7 @@ __all__ = [
     "TelegramAuthError",
     "TelegramRateLimitError",
     "TelegramServerError",
+    "TelegramWebhookConflictError",
     "HealthMonitor",
     "HealthSnapshot",
     "CIRCUIT_CLOSED",
@@ -456,4 +459,5 @@ __all__ = [
     "format_trade_setup_alert",
     "TelegramCommandContext",
     "TelegramCommandHandler",
+    "TelegramCommandListener",
 ]

@@ -100,6 +100,10 @@ class TelegramAPIError(TelegramDeliveryError):
     """Raised when Telegram API returns an error (ok=False) or malformed response."""
 
 
+class TelegramWebhookConflictError(TelegramDeliveryError):
+    """Raised when an active Telegram webhook conflicts with long-polling or webhook check fails."""
+
+
 class TelegramCircuitBreakerOpenError(TelegramDeliveryError):
     """Raised when Telegram delivery is skipped because the circuit breaker is open."""
 
@@ -634,6 +638,7 @@ class TelegramConfig:
     max_message_length: int = TELEGRAM_MAX_MESSAGE_LENGTH
     retry_config: TelegramRetryConfig | None = None
     circuit_breaker_config: TelegramCircuitBreakerConfig | None = None
+    listener_enabled: bool = False
 
     def __post_init__(self) -> None:
         """Validate Telegram configuration safety rules."""
@@ -681,7 +686,17 @@ class TelegramConfig:
                 f"got {type(self.circuit_breaker_config).__name__}."
             )
 
-        # 6. Credential normalization & safety validation
+        # 6. Inbound listener validation
+        if not isinstance(self.listener_enabled, bool):
+            raise ValidationError(
+                f"listener_enabled must be a boolean, got {type(self.listener_enabled).__name__} ({self.listener_enabled!r})."
+            )
+        if self.listener_enabled and not self.enabled:
+            raise ValidationError(
+                "TELEGRAM_LISTENER_ENABLED requires TELEGRAM_ENABLED=true and valid credentials."
+            )
+
+        # 7. Credential normalization & safety validation
         if not self.enabled:
             # When disabled, credentials may be None or strings; validate types safely
             if self.bot_token is not None:
@@ -727,7 +742,8 @@ class TelegramConfig:
             f"TelegramConfig(enabled={self.enabled}, bot_token={token_display}, "
             f"chat_id={self.chat_id!r}, timeout_seconds={self.timeout_seconds}, "
             f"max_message_length={self.max_message_length}, retry_config={self.retry_config!r}, "
-            f"circuit_breaker_config={self.circuit_breaker_config!r})"
+            f"circuit_breaker_config={self.circuit_breaker_config!r}, "
+            f"listener_enabled={self.listener_enabled})"
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -740,6 +756,7 @@ class TelegramConfig:
             "max_message_length": self.max_message_length,
             "retry_config": self.retry_config.to_dict() if self.retry_config is not None else None,
             "circuit_breaker_config": self.circuit_breaker_config.to_dict() if self.circuit_breaker_config is not None else None,
+            "listener_enabled": self.listener_enabled,
         }
 
     def to_safe_dict(self) -> dict[str, Any]:
@@ -766,6 +783,7 @@ def load_telegram_config(
     - TELEGRAM_MAX_RETRY_AFTER_SECONDS: Optional float max retry-after. Default: 60.0.
     - TELEGRAM_CIRCUIT_BREAKER_FAILURE_THRESHOLD: Optional integer threshold. Default: 3.
     - TELEGRAM_CIRCUIT_BREAKER_COOLDOWN_SECONDS: Optional float cooldown. Default: 60.0.
+    - TELEGRAM_LISTENER_ENABLED: Optional boolean string ('true', 'false', '1', '0'). Default: False.
 
     Args:
         env: Optional environment mapping. Defaults to os.environ.
@@ -809,6 +827,21 @@ def load_telegram_config(
                 f"Invalid TELEGRAM_TIMEOUT_SECONDS: {raw_timeout!r}; expected numeric seconds."
             )
 
+    raw_listener = source_env.get("TELEGRAM_LISTENER_ENABLED")
+    if raw_listener is not None:
+        normalized_listener = raw_listener.strip().lower()
+        if normalized_listener in _TRUTHY_VALUES:
+            listener_enabled = True
+        elif normalized_listener in _FALSY_VALUES:
+            listener_enabled = False
+        else:
+            raise ValidationError(
+                f"Invalid boolean value for TELEGRAM_LISTENER_ENABLED: {raw_listener!r}. "
+                "Expected 'true', 'false', '1', '0', 'yes', 'no', 'on', or 'off'."
+            )
+    else:
+        listener_enabled = False
+
     retry_cfg = load_telegram_retry_config(env=source_env)
     cb_cfg = load_telegram_circuit_breaker_config(env=source_env)
 
@@ -819,6 +852,7 @@ def load_telegram_config(
         timeout_seconds=timeout_seconds,
         retry_config=retry_cfg,
         circuit_breaker_config=cb_cfg,
+        listener_enabled=listener_enabled,
     )
 
 
@@ -1552,6 +1586,144 @@ class TelegramClient:
             self._circuit_breaker.record_success()
 
         return result
+
+    def get_updates(
+        self,
+        *,
+        offset: int | None = None,
+        limit: int = 100,
+        timeout_seconds: int = 10,
+        allowed_updates: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Retrieve incoming Telegram updates via long polling.
+
+        Args:
+            offset: Identifier of the first update to be returned.
+                Must be greater by one than the highest among the identifiers of previously
+                received updates to acknowledge previous updates.
+            limit: Number of updates to be retrieved (1-100, default: 100).
+            timeout_seconds: Timeout in seconds for long polling (0-50, default: 10).
+            allowed_updates: Optional sequence of update types to receive.
+
+        Returns:
+            List of update dictionaries, or empty list if Telegram is disabled.
+
+        Raises:
+            ValidationError: If offset, limit, or timeout_seconds violate validation bounds.
+            TelegramConfigurationError: If enabled is True but required credentials are missing.
+            TelegramAuthError: If authentication fails (HTTP 401, 403).
+            TelegramRateLimitError: If rate limit is exceeded (HTTP 429).
+            TelegramNetworkError: If network connectivity fails or requests time out.
+            TelegramAPIError: If Telegram API returns an error response.
+        """
+        if offset is not None:
+            if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+                raise ValidationError(f"offset must be a non-negative integer or None, got {offset!r}.")
+
+        if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 100):
+            raise ValidationError(f"limit must be an integer between 1 and 100, got {limit!r}.")
+
+        if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or not (0 <= timeout_seconds <= 50):
+            raise ValidationError(f"timeout_seconds must be an integer between 0 and 50, got {timeout_seconds!r}.")
+
+        if not self._config.enabled:
+            return []
+
+        if not self._config.bot_token:
+            raise TelegramConfigurationError(
+                "TELEGRAM_BOT_TOKEN is required when Telegram notifications are enabled."
+            )
+
+        url = f"{self._base_url}/bot{self._config.bot_token}/getUpdates"
+        payload: dict[str, Any] = {
+            "limit": limit,
+            "timeout": timeout_seconds,
+        }
+        if offset is not None:
+            payload["offset"] = offset
+        if allowed_updates is not None:
+            payload["allowed_updates"] = list(allowed_updates)
+
+        # Allow sufficient time for the long-poll HTTP request plus socket overhead
+        req_timeout = max(self._config.timeout_seconds, float(timeout_seconds) + 5.0)
+
+        try:
+            response = self._session.post(
+                url,
+                json=payload,
+                timeout=req_timeout,
+                allow_redirects=False,
+            )
+        except requests.exceptions.Timeout as exc:
+            sanitized = _sanitize_text(str(exc), self._config.bot_token)
+            raise TelegramNetworkError(
+                f"Request timed out while polling Telegram updates: {sanitized}"
+            ) from None
+        except requests.exceptions.ConnectionError as exc:
+            sanitized = _sanitize_text(str(exc), self._config.bot_token)
+            raise TelegramNetworkError(
+                f"Connection error while polling Telegram updates: {sanitized}"
+            ) from None
+        except requests.exceptions.RequestException as exc:
+            sanitized = _sanitize_text(str(exc), self._config.bot_token)
+            raise TelegramNetworkError(
+                f"Network failure while polling Telegram updates: {sanitized}"
+            ) from None
+
+        data = self._handle_response(response)
+        raw_result = data.get("result", [])
+        if not isinstance(raw_result, list):
+            raise TelegramAPIError(
+                f"Expected list for updates result, got {type(raw_result).__name__}."
+            )
+        return raw_result
+
+    def get_webhook_info(self) -> dict[str, Any] | None:
+        """Query getWebhookInfo to check current webhook status.
+
+        Returns:
+            Dictionary containing webhook info, or None if Telegram is disabled.
+
+        Raises:
+            TelegramConfigurationError: If enabled is True but bot_token is missing.
+            TelegramDeliveryError: On communication failure.
+        """
+        if not self._config.enabled:
+            return None
+
+        if not self._config.bot_token:
+            raise TelegramConfigurationError(
+                "TELEGRAM_BOT_TOKEN is required when Telegram notifications are enabled."
+            )
+
+        url = f"{self._base_url}/bot{self._config.bot_token}/getWebhookInfo"
+        try:
+            response = self._session.get(
+                url,
+                timeout=self._config.timeout_seconds,
+                allow_redirects=False,
+            )
+        except requests.exceptions.Timeout as exc:
+            sanitized = _sanitize_text(str(exc), self._config.bot_token)
+            raise TelegramNetworkError(
+                f"Request timed out while querying webhook info: {sanitized}"
+            ) from None
+        except requests.exceptions.ConnectionError as exc:
+            sanitized = _sanitize_text(str(exc), self._config.bot_token)
+            raise TelegramNetworkError(
+                f"Connection error while querying webhook info: {sanitized}"
+            ) from None
+        except requests.exceptions.RequestException as exc:
+            sanitized = _sanitize_text(str(exc), self._config.bot_token)
+            raise TelegramNetworkError(
+                f"Network failure while querying webhook info: {sanitized}"
+            ) from None
+
+        data = self._handle_response(response)
+        result = data.get("result", {})
+        if isinstance(result, dict):
+            return result
+        return {}
 
     def _handle_response(self, response: requests.Response) -> dict[str, Any]:
         """Inspect HTTP response status and Telegram JSON envelope.

@@ -58,7 +58,9 @@ from src.telegram_notifier import (
     TelegramDeliveryError,
     TelegramNetworkError,
     TelegramServerError,
+    TelegramWebhookConflictError,
 )
+from src.telegram_commands import TelegramCommandListener
 
 
 
@@ -738,8 +740,9 @@ def test_main_cli_invalid_symbols_exits_with_code_1(capsys: pytest.CaptureFixtur
 # 11. Scanner-to-Telegram Integration Tests (Milestone 10 Step 3)
 # ==============================================================================
 
-def test_telegram_integration_disabled_by_default() -> None:
+def test_telegram_integration_disabled_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify Telegram integration is disabled by default in create_scanner_runner."""
+    monkeypatch.delenv("TELEGRAM_ENABLED", raising=False)
     runner = create_scanner_runner()
     # When TELEGRAM_ENABLED is not in environment, telegram_client is None
     assert runner.telegram_client is None
@@ -1584,3 +1587,257 @@ def test_phase_2j_restart_reload_followed_by_replay_same_alert_no_duplicate(tmp_
     assert pm2.open_position_count == 1
     assert pm2.cash == cash_after_buy
     assert len(pm2.closed_trades) == 0
+
+
+# ==============================================================================
+# Milestone 16F — Controlled Telegram Listener Integration Tests
+# ==============================================================================
+
+def test_listener_not_constructed_or_started_when_flag_false() -> None:
+    """Verify that the Telegram listener is not constructed or started when disabled."""
+    mock_client = MagicMock(spec=TelegramClient)
+    mock_client.is_enabled = True
+
+    # 1. Default constructor without listener arguments
+    runner = ScannerRunner(
+        scanner=MockScanner(),
+        telegram_client=mock_client,
+    )
+    assert runner.telegram_listener_enabled is False
+    assert runner.telegram_listener is None
+    runner.run(max_iterations=1)
+
+    # 2. Explicit telegram_listener_enabled=False
+    runner_explicit = ScannerRunner(
+        scanner=MockScanner(),
+        telegram_client=mock_client,
+        telegram_listener_enabled=False,
+    )
+    assert runner_explicit.telegram_listener_enabled is False
+    assert runner_explicit.telegram_listener is None
+    runner_explicit.run(max_iterations=1)
+
+
+def test_listener_starts_only_when_explicitly_enabled() -> None:
+    """Verify that the Telegram listener starts only when explicitly enabled."""
+    mock_client = MagicMock(spec=TelegramClient)
+    mock_client.is_enabled = True
+
+    mock_listener = MagicMock(spec=TelegramCommandListener)
+    mock_listener.start = MagicMock()
+    mock_listener.stop = MagicMock(return_value=True)
+
+    runner = ScannerRunner(
+        scanner=MockScanner(),
+        telegram_client=mock_client,
+        telegram_listener_enabled=True,
+        telegram_listener=mock_listener,
+    )
+    assert runner.telegram_listener_enabled is True
+    assert runner.telegram_listener is mock_listener
+
+    # Before run: not started
+    mock_listener.start.assert_not_called()
+
+    # During run: started and stopped in finally
+    runner.run(max_iterations=1)
+    mock_listener.start.assert_called_once()
+    mock_listener.stop.assert_called_once()
+
+
+def test_invalid_listener_configuration_fails_safely() -> None:
+    """Verify that invalid configuration fails safely with ValidationError."""
+    # 1. telegram_listener_enabled=True without client
+    with pytest.raises(ValidationError, match="requires a configured and enabled TelegramClient"):
+        ScannerRunner(
+            scanner=MockScanner(),
+            telegram_client=None,
+            telegram_listener_enabled=True,
+        )
+
+    # 2. telegram_listener_enabled=True with disabled client
+    disabled_client = MagicMock(spec=TelegramClient)
+    disabled_client.is_enabled = False
+    with pytest.raises(ValidationError, match="requires a configured and enabled TelegramClient"):
+        ScannerRunner(
+            scanner=MockScanner(),
+            telegram_client=disabled_client,
+            telegram_listener_enabled=True,
+        )
+
+    # 3. Non-boolean telegram_listener_enabled
+    with pytest.raises(ValidationError, match="telegram_listener_enabled must be a boolean"):
+        ScannerRunner(
+            scanner=MockScanner(),
+            telegram_listener_enabled="true",  # type: ignore[arg-type]
+        )
+
+    # 4. Invalid telegram_listener type
+    enabled_client = MagicMock(spec=TelegramClient)
+    enabled_client.is_enabled = True
+    with pytest.raises(ValidationError, match="Expected TelegramCommandListener"):
+        ScannerRunner(
+            scanner=MockScanner(),
+            telegram_client=enabled_client,
+            telegram_listener_enabled=True,
+            telegram_listener="not_a_listener",  # type: ignore[arg-type]
+        )
+
+
+def test_webhook_conflict_or_startup_exception_fails_safely_no_thread_or_lock_leak(tmp_path: Path) -> None:
+    """Verify that listener startup failures release locks and clean up resources without leaking threads."""
+    state_file = tmp_path / "portfolio_webhook_conflict.json"
+    pm = PaperPortfolioManager(
+        PaperRiskConfig(initial_cash=10000.0),
+        state_file_path=state_file,
+        auto_persist=True,
+    )
+
+    mock_client = MagicMock(spec=TelegramClient)
+    mock_client.is_enabled = True
+    mock_client.config = MagicMock()
+    mock_client.config.bot_token = "SECRET_TOKEN_123"
+
+    mock_listener = MagicMock(spec=TelegramCommandListener)
+    mock_listener.start = MagicMock(
+        side_effect=TelegramWebhookConflictError("Active webhook at https://api.telegram.org/botSECRET_TOKEN_123/hook")
+    )
+    mock_listener.stop = MagicMock(return_value=True)
+
+    output_lines: list[str] = []
+    runner = ScannerRunner(
+        scanner=MockScanner(),
+        telegram_client=mock_client,
+        portfolio_manager=pm,
+        paper_execution_enabled=True,
+        telegram_listener_enabled=True,
+        telegram_listener=mock_listener,
+        output_fn=output_lines.append,
+    )
+
+    with pytest.raises(TelegramWebhookConflictError):
+        runner.run(max_iterations=1)
+
+    # 1. State lock was released cleanly in finally block
+    assert runner.state_lock is None
+
+    # 2. Listener stop was invoked cleanly
+    mock_listener.stop.assert_called_once()
+
+    # 3. Sanitized error output does not leak secrets
+    assert any("[Telegram Listener Error]" in line for line in output_lines)
+    assert not any("SECRET_TOKEN_123" in line for line in output_lines)
+
+
+def test_requested_shutdown_and_close_stop_listener() -> None:
+    """Verify requested shutdown and close() signal and stop the listener."""
+    mock_client = MagicMock(spec=TelegramClient)
+    mock_client.is_enabled = True
+
+    mock_listener = MagicMock(spec=TelegramCommandListener)
+    mock_listener.stop_event = threading.Event()
+    mock_listener.stop = MagicMock(return_value=True)
+
+    runner = ScannerRunner(
+        scanner=MockScanner(),
+        telegram_client=mock_client,
+        telegram_listener_enabled=True,
+        telegram_listener=mock_listener,
+    )
+
+    # request_shutdown signals stop_event
+    runner.request_shutdown("SIGINT")
+    assert mock_listener.stop_event.is_set()
+
+    # close() calls stop()
+    runner.close()
+    mock_listener.stop.assert_called_once()
+
+    # Repeated close() is safe and idempotent
+    runner.close()
+    mock_listener.stop.assert_called_once()
+
+
+def test_stop_telegram_listener_idempotent() -> None:
+    """Verify stop_telegram_listener is safe and idempotent."""
+    # When runner has no listener: returns True
+    runner_no_listener = ScannerRunner(scanner=MockScanner())
+    assert runner_no_listener.stop_telegram_listener() is True
+    assert runner_no_listener.stop_telegram_listener() is True
+
+    # When runner has a mock listener
+    mock_client = MagicMock(spec=TelegramClient)
+    mock_client.is_enabled = True
+    mock_listener = MagicMock(spec=TelegramCommandListener)
+    mock_listener.stop = MagicMock(return_value=True)
+
+    runner = ScannerRunner(
+        scanner=MockScanner(),
+        telegram_client=mock_client,
+        telegram_listener_enabled=True,
+        telegram_listener=mock_listener,
+    )
+    assert runner.stop_telegram_listener(timeout_seconds=2.0) is True
+    assert runner.stop_telegram_listener(timeout_seconds=2.0) is True
+    assert mock_listener.stop.call_count == 2
+
+
+def test_create_scanner_runner_listener_opt_in_resolution() -> None:
+    """Verify create_scanner_runner listener flag resolution and defaults."""
+    # Default without env or flags -> False
+    with patch("src.scanner_runner.load_telegram_config") as mock_cfg_loader:
+        mock_cfg = MagicMock()
+        mock_cfg.enabled = False
+        mock_cfg.listener_enabled = False
+        mock_cfg_loader.return_value = mock_cfg
+
+        runner = create_scanner_runner(
+            candlestick_client=MagicMock(spec=CandlestickClient),
+        )
+        assert runner.telegram_listener_enabled is False
+        assert runner.telegram_listener is None
+
+    # Explicit flag True but Telegram disabled -> ValidationError
+    with patch("src.scanner_runner.load_telegram_config") as mock_cfg_loader:
+        mock_cfg = MagicMock()
+        mock_cfg.enabled = False
+        mock_cfg.listener_enabled = False
+        mock_cfg_loader.return_value = mock_cfg
+
+        with pytest.raises(ValidationError, match="requires a configured and enabled TelegramClient"):
+            create_scanner_runner(
+                candlestick_client=MagicMock(spec=CandlestickClient),
+                telegram_listener_enabled=True,
+            )
+
+    # Explicit flag True with Telegram enabled -> enabled
+    with patch("src.scanner_runner.load_telegram_config") as mock_cfg_loader:
+        mock_cfg = MagicMock()
+        mock_cfg.enabled = True
+        mock_cfg.listener_enabled = False
+        mock_cfg.bot_token = "123:ABC"
+        mock_cfg.chat_id = "456"
+        mock_cfg_loader.return_value = mock_cfg
+
+        mock_tg_client = MagicMock(spec=TelegramClient)
+        mock_tg_client.is_enabled = True
+        mock_tg_client.config = mock_cfg
+
+        runner = create_scanner_runner(
+            candlestick_client=MagicMock(spec=CandlestickClient),
+            telegram_client=mock_tg_client,
+            telegram_listener_enabled=True,
+        )
+        assert runner.telegram_listener_enabled is True
+        assert runner.telegram_listener is not None
+
+
+def test_run_scanner_accepts_listener_parameters() -> None:
+    """Verify convenience run_scanner entry point accepts listener parameters."""
+    mock_scanner = MockScanner()
+    res = run_scanner(
+        scanner=mock_scanner,
+        max_iterations=1,
+        telegram_listener_enabled=False,
+    )
+    assert res == 1

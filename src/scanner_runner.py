@@ -193,6 +193,8 @@ def create_scanner_runner(
     report_output_path: str | Path | None = None,
     report_on_shutdown: bool = False,
     report_format: str = "json",
+    telegram_listener_enabled: bool | None = None,
+    telegram_listener: Any | None = None,
 ) -> ScannerRunner:
     """Create a fully assembled ScannerRunner instance with injected or default dependencies.
 
@@ -217,6 +219,9 @@ def create_scanner_runner(
         report_output_path: Optional filesystem path for automated portfolio report export.
         report_on_shutdown: If True, exports portfolio report cleanly when runner terminates.
         report_format: Report export format ('json', 'markdown', or 'both'). Defaults to 'json'.
+        telegram_listener_enabled: Optional boolean enabling inbound Telegram command listener.
+                                   If None, resolves from TelegramConfig.listener_enabled. Defaults to False.
+        telegram_listener: Optional pre-configured TelegramCommandListener instance.
 
     Returns:
         Configured ScannerRunner instance.
@@ -267,6 +272,13 @@ def create_scanner_runner(
             else:
                 resolved_telegram = None
 
+        if telegram_listener_enabled is not None:
+            resolved_listener_enabled = bool(telegram_listener_enabled)
+        elif resolved_telegram is not None and getattr(getattr(resolved_telegram, "config", None), "listener_enabled", False):
+            resolved_listener_enabled = True
+        else:
+            resolved_listener_enabled = False
+
         return ScannerRunner(
             scanner=scanner,
             poll_interval_seconds=poll_interval_seconds,
@@ -283,6 +295,8 @@ def create_scanner_runner(
             report_output_path=report_output_path,
             report_on_shutdown=report_on_shutdown,
             report_format=report_format,
+            telegram_listener_enabled=resolved_listener_enabled,
+            telegram_listener=telegram_listener,
         )
     except Exception:
         # Partial initialization failure cleanup for internally instantiated resources
@@ -418,6 +432,8 @@ class ScannerRunner:
         report_output_path: str | Path | None = None,
         report_on_shutdown: bool = False,
         report_format: str = "json",
+        telegram_listener_enabled: bool = False,
+        telegram_listener: Any | None = None,
     ) -> None:
         """Initialize scanner runner with validated dependencies.
 
@@ -438,6 +454,8 @@ class ScannerRunner:
             report_output_path: Optional filesystem path for automated portfolio report export.
             report_on_shutdown: If True, exports portfolio report cleanly when runner terminates.
             report_format: Report export format ('json', 'markdown', or 'both'). Defaults to 'json'.
+            telegram_listener_enabled: If True, starts background Telegram command listener during execution.
+            telegram_listener: Optional pre-configured TelegramCommandListener instance.
 
         Raises:
             ValidationError: If dependencies are invalid or poll_interval_seconds is not positive.
@@ -478,6 +496,36 @@ class ScannerRunner:
             self._telegram_client: TelegramClient | None = telegram_client
         else:
             self._telegram_client = None
+
+        if not isinstance(telegram_listener_enabled, bool):
+            raise ValidationError(
+                f"telegram_listener_enabled must be a boolean, got {type(telegram_listener_enabled).__name__}."
+            )
+        self._telegram_listener_enabled: bool = telegram_listener_enabled
+
+        if self._telegram_listener_enabled and (
+            self._telegram_client is None or not getattr(self._telegram_client, "is_enabled", False)
+        ):
+            raise ValidationError(
+                "telegram_listener_enabled requires a configured and enabled TelegramClient."
+            )
+
+        if telegram_listener is not None:
+            from src.telegram_commands import TelegramCommandListener
+            if not isinstance(telegram_listener, TelegramCommandListener) and type(telegram_listener).__name__ not in ("TelegramCommandListener", "MagicMock", "Mock"):
+                raise ValidationError(
+                    f"Expected TelegramCommandListener instance for telegram_listener, got {type(telegram_listener).__name__}."
+                )
+            self._telegram_listener = telegram_listener
+        elif self._telegram_listener_enabled:
+            from src.telegram_commands import TelegramCommandListener
+            self._telegram_listener = TelegramCommandListener(
+                client=self._telegram_client,
+                context_provider=self.get_telegram_command_context,
+                authorized_chat_id=self._telegram_client.config.chat_id,
+            )
+        else:
+            self._telegram_listener = None
 
         if health_monitor is not None:
             if not isinstance(health_monitor, HealthMonitor) and type(health_monitor).__name__ not in ("HealthMonitor", "MagicMock", "Mock"):
@@ -549,6 +597,37 @@ class ScannerRunner:
         self._recent_trade_setups: deque[TradeSetup] = deque(maxlen=100)
         self._start_monotonic: float | None = None
         self._command_handler: Any | None = None
+
+    @property
+    def telegram_listener_enabled(self) -> bool:
+        """Return True if inbound Telegram command listener is enabled."""
+        return self._telegram_listener_enabled
+
+    @property
+    def telegram_listener(self) -> Any | None:
+        """Attached TelegramCommandListener instance or None."""
+        return self._telegram_listener
+
+    def stop_telegram_listener(self, timeout_seconds: float | None = None) -> bool:
+        """Stop and join the background Telegram command listener idempotently.
+
+        Args:
+            timeout_seconds: Optional maximum join wait duration in seconds.
+
+        Returns:
+            True if listener was stopped or was not running; False if join timed out.
+        """
+        if self._telegram_listener is not None:
+            try:
+                if hasattr(self._telegram_listener, "stop"):
+                    return bool(self._telegram_listener.stop(timeout_seconds=timeout_seconds))
+                elif hasattr(self._telegram_listener, "stop_event"):
+                    self._telegram_listener.stop_event.set()
+                    return True
+            except Exception as exc:
+                logger.warning("Error stopping Telegram command listener: %s", exc)
+                return False
+        return True
 
     @property
     def clock_fn(self) -> Callable[[], float]:
@@ -910,12 +989,19 @@ class ScannerRunner:
         self._stop_event.set()
         if self._external_stop_event is not None:
             self._external_stop_event.set()
+        if self._telegram_listener is not None and hasattr(self._telegram_listener, "stop_event"):
+            try:
+                self._telegram_listener.stop_event.set()
+            except Exception:
+                pass
 
     def close(self) -> None:
         """Close runner-owned network resources cleanly and idempotently."""
         if self._is_closed:
             return
         self._is_closed = True
+
+        self.stop_telegram_listener()
 
         if self._close_scanner:
             try:
@@ -1039,6 +1125,17 @@ class ScannerRunner:
             self._health_monitor.record_run_start()
             if sig_ctx is not None:
                 sig_ctx.install()
+
+            if self._telegram_listener_enabled and self._telegram_listener is not None:
+                try:
+                    self._telegram_listener.start()
+                except Exception as exc:
+                    token = getattr(getattr(self._telegram_client, "config", None), "bot_token", None)
+                    from src.telegram_notifier import _sanitize_text
+                    sanitized_err = _sanitize_text(str(exc), token)
+                    logger.error("Failed to start Telegram command listener: %s", sanitized_err)
+                    self._output_fn(f"[Telegram Listener Error] Startup failed: {sanitized_err}")
+                    raise
 
             while True:
                 # 1. Stop event / shutdown check before starting an iteration
@@ -1190,6 +1287,7 @@ class ScannerRunner:
 
         finally:
             self._is_running = False
+            self.stop_telegram_listener()
             self._health_monitor.record_run_stop()
             if sig_ctx is not None:
                 sig_ctx.restore()
@@ -1250,6 +1348,8 @@ def run_scanner(
     report_output_path: str | Path | None = None,
     report_on_shutdown: bool = False,
     report_format: str = "json",
+    telegram_listener_enabled: bool = False,
+    telegram_listener: Any | None = None,
 ) -> int:
     """Convenience runner entry point orchestrating continuous scans.
 
@@ -1271,6 +1371,8 @@ def run_scanner(
         report_output_path: Optional report export destination.
         report_on_shutdown: If True, exports portfolio report cleanly on shutdown.
         report_format: Report format ('json', 'markdown', or 'both'). Defaults to 'json'.
+        telegram_listener_enabled: Whether to start inbound Telegram command listener. Defaults to False.
+        telegram_listener: Optional pre-configured TelegramCommandListener instance.
 
     Returns:
         Number of scan iterations completed.
@@ -1289,6 +1391,8 @@ def run_scanner(
         report_output_path=report_output_path,
         report_on_shutdown=report_on_shutdown,
         report_format=report_format,
+        telegram_listener_enabled=telegram_listener_enabled,
+        telegram_listener=telegram_listener,
     )
     return runner.run(
         max_iterations=max_iterations,
@@ -1411,6 +1515,12 @@ def main(args: Sequence[str] | None = None) -> int:
         type=float,
         default=None,
         help="Maximum portfolio drawdown limit fraction before circuit breaker halts BUYs (e.g. 0.05 for 5%%). Requires --paper-trading.",
+    )
+    parser.add_argument(
+        "--telegram-listener",
+        action="store_true",
+        default=False,
+        help="Explicitly enable inbound interactive Telegram command listener (default: False).",
     )
 
     parsed = parser.parse_args(args)
@@ -1611,6 +1721,7 @@ def main(args: Sequence[str] | None = None) -> int:
             report_output_path=parsed.report_output_path,
             report_on_shutdown=parsed.report_on_shutdown,
             report_format=report_fmt,
+            telegram_listener_enabled=True if parsed.telegram_listener else None,
         )
 
         if parsed.health or parsed.health_json:
@@ -1639,7 +1750,7 @@ def main(args: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\nScanner stopped by user (Ctrl+C). Exiting cleanly.")
         return 0
-    except (ValidationError, ValueError, PortfolioStateError, OSError) as exc:
+    except (ValidationError, ValueError, PortfolioStateError, OSError, TelegramDeliveryError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     finally:

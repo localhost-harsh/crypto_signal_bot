@@ -520,8 +520,9 @@ def make_mock_response(
     return resp
 
 
-def test_telegram_client_init_defaults() -> None:
+def test_telegram_client_init_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify TelegramClient initializes with default config and default HTTPS endpoint."""
+    monkeypatch.delenv("TELEGRAM_ENABLED", raising=False)
     client = TelegramClient()
     assert client.is_enabled is False
     assert client.config.enabled is False
@@ -1789,3 +1790,97 @@ def test_retry_logging_on_exhaustion_does_not_leak_tokens(caplog: pytest.LogCapt
     assert secret_token not in log_text
     assert "Telegram delivery attempts exhausted (3/3)" in log_text
     assert "[REDACTED]" in log_text
+
+
+# ==============================================================================
+# Tests for get_updates & get_webhook_info (Milestone 16B)
+# ==============================================================================
+
+def test_get_updates_validation_bounds() -> None:
+    """Verify get_updates validates offset, limit, and timeout."""
+    cfg = TelegramConfig(enabled=True, bot_token="token123", chat_id="123")
+    client = TelegramClient(config=cfg, session=MagicMock(spec=requests.Session))
+
+    with pytest.raises(ValidationError, match="offset"):
+        client.get_updates(offset=-1)
+
+    with pytest.raises(ValidationError, match="offset"):
+        client.get_updates(offset=True)  # type: ignore[arg-type]
+
+    with pytest.raises(ValidationError, match="limit"):
+        client.get_updates(limit=0)
+
+    with pytest.raises(ValidationError, match="limit"):
+        client.get_updates(limit=101)
+
+    with pytest.raises(ValidationError, match="timeout_seconds"):
+        client.get_updates(timeout_seconds=-1)
+
+    with pytest.raises(ValidationError, match="timeout_seconds"):
+        client.get_updates(timeout_seconds=51)
+
+
+def test_get_updates_disabled_returns_empty() -> None:
+    """Verify get_updates returns empty list when Telegram is disabled."""
+    cfg = TelegramConfig(enabled=False)
+    client = TelegramClient(config=cfg, session=MagicMock(spec=requests.Session))
+    res = client.get_updates()
+    assert res == []
+
+
+def test_get_updates_missing_token_raises_configuration_error() -> None:
+    """Verify get_updates raises TelegramConfigurationError when token is missing."""
+    cfg = TelegramConfig(enabled=False)
+    object.__setattr__(cfg, "enabled", True)
+    object.__setattr__(cfg, "bot_token", None)
+    client = TelegramClient(config=cfg, session=MagicMock(spec=requests.Session))
+    with pytest.raises(TelegramConfigurationError, match="TELEGRAM_BOT_TOKEN is required"):
+        client.get_updates()
+
+
+def test_get_updates_success_payload() -> None:
+    """Verify get_updates issues correct POST request and returns updates list."""
+    cfg = TelegramConfig(enabled=True, bot_token="my-token", chat_id="123")
+    mock_session = MagicMock(spec=requests.Session)
+    mock_resp = MagicMock(spec=requests.Response)
+    mock_resp.status_code = 200
+    mock_resp.is_redirect = False
+    mock_resp.json.return_value = {
+        "ok": True,
+        "result": [
+            {"update_id": 1, "message": {"text": "/status"}},
+            {"update_id": 2, "message": {"text": "/help"}},
+        ],
+    }
+    mock_session.post.return_value = mock_resp
+
+    client = TelegramClient(config=cfg, session=mock_session)
+    updates = client.get_updates(offset=1, limit=50, timeout_seconds=20)
+    assert len(updates) == 2
+    assert updates[0]["update_id"] == 1
+
+    call_args = mock_session.post.call_args
+    assert call_args[0][0] == "https://api.telegram.org/botmy-token/getUpdates"
+    payload = call_args[1]["json"]
+    assert payload["offset"] == 1
+    assert payload["limit"] == 50
+    assert payload["timeout"] == 20
+    assert call_args[1]["allow_redirects"] is False
+
+
+def test_get_webhook_info_success() -> None:
+    """Verify get_webhook_info queries endpoint and returns dictionary."""
+    cfg = TelegramConfig(enabled=True, bot_token="my-token", chat_id="123")
+    mock_session = MagicMock(spec=requests.Session)
+    mock_resp = MagicMock(spec=requests.Response)
+    mock_resp.status_code = 200
+    mock_resp.is_redirect = False
+    mock_resp.json.return_value = {
+        "ok": True,
+        "result": {"url": "https://example.com/tg", "pending_update_count": 0},
+    }
+    mock_session.get.return_value = mock_resp
+
+    client = TelegramClient(config=cfg, session=mock_session)
+    info = client.get_webhook_info()
+    assert info == {"url": "https://example.com/tg", "pending_update_count": 0}

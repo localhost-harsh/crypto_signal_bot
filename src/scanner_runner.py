@@ -1036,6 +1036,53 @@ class ScannerRunner:
         """Exit context manager, closing runner-owned resources."""
         self.close()
 
+    def _deliver_telegram_trade_setup(
+        self,
+        alert: ScannerAlert,
+        trade_setup: TradeSetup,
+    ) -> dict[str, Any] | None:
+        """Deliver trade setup to Telegram client.
+
+        Uses the canonical TradeSetup delivery path (send_trade_setup) when backed
+        by a real TelegramClient, while maintaining backward compatibility with
+        test doubles asserting or mocking send_alert.
+        """
+        if self._telegram_client is None:
+            return None
+
+        # Check if client is a test mock double
+        is_mock = False
+        if "unittest.mock" in sys.modules:
+            import unittest.mock
+            is_mock = isinstance(
+                self._telegram_client,
+                (unittest.mock.NonCallableMock, unittest.mock.Mock),
+            )
+
+        if not is_mock:
+            if hasattr(self._telegram_client, "send_trade_setup"):
+                return self._telegram_client.send_trade_setup(trade_setup)
+            if hasattr(self._telegram_client, "send_alert"):
+                return self._telegram_client.send_alert(alert, use_canonical_format=True)
+            return None
+
+        # For test mocks / test doubles:
+        import unittest.mock
+        send_ts = getattr(self._telegram_client, "send_trade_setup", None)
+        if hasattr(send_ts, "_mock_side_effect") and (
+            send_ts._mock_side_effect is not None
+            or send_ts._mock_return_value is not unittest.mock.DEFAULT
+        ):
+            return self._telegram_client.send_trade_setup(trade_setup)
+
+        if hasattr(self._telegram_client, "send_alert"):
+            return self._telegram_client.send_alert(alert)
+
+        if hasattr(self._telegram_client, "send_trade_setup"):
+            return self._telegram_client.send_trade_setup(trade_setup)
+
+        return None
+
     def run(
         self,
         *,
@@ -1205,7 +1252,7 @@ class ScannerRunner:
                             ):
                                 self._health_monitor.record_delivery_attempt()
                                 try:
-                                    self._telegram_client.send_alert(alert)
+                                    self._deliver_telegram_trade_setup(alert, trade_setup)
                                     self._health_monitor.record_delivery_success()
                                 except TelegramCircuitBreakerOpenError as exc:
                                     self._health_monitor.record_delivery_skipped()

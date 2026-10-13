@@ -961,11 +961,16 @@ def format_trade_setup_alert(
     Raises:
         ValidationError: If setup is invalid or max_length is not a positive integer.
     """
-    from src.trade_setup import TradeSetup
+    from src.scanner import ScannerAlert
+    from src.trade_setup import TradeSetup, create_trade_setup_from_alert
 
-    if not isinstance(setup, TradeSetup):
+    if isinstance(setup, ScannerAlert):
+        target_setup = create_trade_setup_from_alert(setup)
+    elif isinstance(setup, TradeSetup):
+        target_setup = setup
+    else:
         raise ValidationError(
-            f"Expected TradeSetup instance for setup, got {type(setup).__name__}."
+            f"Expected TradeSetup or ScannerAlert instance for setup, got {type(setup).__name__}."
         )
 
     if (
@@ -977,44 +982,44 @@ def format_trade_setup_alert(
             f"max_length must be a positive integer, got {max_length!r}."
         )
 
-    utc_dt = datetime.fromtimestamp(setup.timestamp_ms / 1000.0, tz=timezone.utc)
+    utc_dt = datetime.fromtimestamp(target_setup.timestamp_ms / 1000.0, tz=timezone.utc)
     utc_str = utc_dt.strftime("%Y-%m-%d %H:%M:%S UTC")
 
     # Format Entry
-    if setup.entry_zone is not None:
-        entry_str = f"{setup.entry_zone[0]:,.2f} – {setup.entry_zone[1]:,.2f}"
-    elif setup.entry_price is not None:
-        entry_str = f"{setup.entry_price:,.2f}"
+    if target_setup.entry_zone is not None:
+        entry_str = f"{target_setup.entry_zone[0]:,.2f} – {target_setup.entry_zone[1]:,.2f}"
+    elif target_setup.entry_price is not None:
+        entry_str = f"{target_setup.entry_price:,.2f}"
     else:
         entry_str = "Unavailable"
 
     # Format Stop Loss
-    if setup.stop_loss is not None:
-        sl_str = f"{setup.stop_loss:,.2f}"
+    if target_setup.stop_loss is not None:
+        sl_str = f"{target_setup.stop_loss:,.2f}"
     else:
         sl_str = "Unavailable (strategy uses dynamic indicator exits)"
 
     # Format Take Profits
-    tp1_str = f"{setup.take_profit_1:,.2f}" if setup.take_profit_1 is not None else "Unavailable"
-    tp2_str = f"{setup.take_profit_2:,.2f}" if setup.take_profit_2 is not None else "Unavailable"
-    tp3_str = f"{setup.take_profit_3:,.2f}" if setup.take_profit_3 is not None else "Unavailable"
+    tp1_str = f"{target_setup.take_profit_1:,.2f}" if target_setup.take_profit_1 is not None else "Unavailable"
+    tp2_str = f"{target_setup.take_profit_2:,.2f}" if target_setup.take_profit_2 is not None else "Unavailable"
+    tp3_str = f"{target_setup.take_profit_3:,.2f}" if target_setup.take_profit_3 is not None else "Unavailable"
 
     # Format Risk / Reward
-    rr_str = f"1:{setup.risk_reward_ratio:.2f}" if setup.risk_reward_ratio is not None else "Unavailable"
+    rr_str = f"1:{target_setup.risk_reward_ratio:.2f}" if target_setup.risk_reward_ratio is not None else "Unavailable"
 
     # Format Confidence
-    conf_str = f"{setup.confidence * 100.0:.1f}%" if setup.confidence is not None else "Unavailable"
+    conf_str = f"{target_setup.confidence * 100.0:.1f}%" if target_setup.confidence is not None else "Unavailable"
 
     # Format Invalidation
-    inval_str = setup.invalidation_condition or "None specified"
+    inval_str = target_setup.invalidation_condition or "None specified"
 
     lines = [
-        f"CRYPTO TRADE SETUP: [{setup.direction}] {setup.symbol} ({setup.timeframe})",
+        f"CRYPTO TRADE SETUP: [{target_setup.direction}] {target_setup.symbol} ({target_setup.timeframe})",
         "",
-        f"Status:             {setup.status}",
-        f"Symbol:             {setup.symbol}",
-        f"Timeframe:          {setup.timeframe}",
-        f"Direction:          {setup.direction}",
+        f"Status:             {target_setup.status}",
+        f"Symbol:             {target_setup.symbol}",
+        f"Timeframe:          {target_setup.timeframe}",
+        f"Direction:          {target_setup.direction}",
         f"Entry Reference:    {entry_str}",
         f"Stop Loss:          {sl_str}",
         f"Take Profit 1:      {tp1_str}",
@@ -1024,14 +1029,14 @@ def format_trade_setup_alert(
         f"Confidence:         {conf_str}",
         f"Invalidation:       {inval_str}",
         f"Candle Close (UTC): {utc_str}",
-        f"Setup ID:           {setup.setup_id}",
-        f"Rationale:          {setup.rationale}",
+        f"Setup ID:           {target_setup.setup_id}",
+        f"Rationale:          {target_setup.rationale}",
     ]
 
-    if setup.indicators:
+    if target_setup.indicators:
         lines.append("")
         lines.append("Indicators:")
-        for k, v in sorted(setup.indicators.items()):
+        for k, v in sorted(target_setup.indicators.items()):
             if isinstance(v, float):
                 val_str = f"{v:,.4f}" if abs(v) < 10.0 else f"{v:,.2f}"
             elif v is None:
@@ -1501,13 +1506,20 @@ class TelegramClient:
 
         return result
 
-    def send_alert(self, alert: ScannerAlert) -> dict[str, Any] | None:
+    def send_alert(
+        self,
+        alert: ScannerAlert,
+        *,
+        use_canonical_format: bool = False,
+    ) -> dict[str, Any] | None:
         """Format and deliver a ScannerAlert as a plain-text Telegram message.
 
         Checks circuit breaker before network dispatch and applies bounded retries.
 
         Args:
             alert: Validated ScannerAlert instance.
+            use_canonical_format: If True, formats using format_trade_setup_alert (canonical TradeSetup schema).
+                If False, formats using legacy format_telegram_alert. Defaults to False.
 
         Returns:
             Parsed Telegram response dict on success, or None if notifications are disabled.
@@ -1517,7 +1529,11 @@ class TelegramClient:
             TelegramCircuitBreakerOpenError: If circuit breaker is OPEN.
             TelegramDeliveryError: On final delivery failure after all retries are exhausted.
         """
-        message_text = format_telegram_alert(alert, max_length=self._config.max_message_length)
+        if use_canonical_format:
+            message_text = format_trade_setup_alert(alert, max_length=self._config.max_message_length)
+        else:
+            message_text = format_telegram_alert(alert, max_length=self._config.max_message_length)
+
         if not self._config.enabled:
             return None
 
@@ -1550,7 +1566,7 @@ class TelegramClient:
         Checks circuit breaker before network dispatch and applies bounded retries.
 
         Args:
-            setup: Validated TradeSetup instance.
+            setup: Validated TradeSetup or ScannerAlert instance.
 
         Returns:
             Parsed Telegram response dict on success, or None if notifications are disabled.
@@ -1567,11 +1583,13 @@ class TelegramClient:
         if self._circuit_breaker is not None:
             self._circuit_breaker.before_request()
 
+        alert_id = getattr(setup, "setup_id", None) or getattr(setup, "alert_id", None)
+
         try:
             if self._retry_policy is not None:
                 result = self._retry_policy.execute(
                     lambda: self._send_message_single(message_text),
-                    alert_id=setup.setup_id,
+                    alert_id=alert_id,
                 )
             else:
                 result = self._send_message_single(message_text)

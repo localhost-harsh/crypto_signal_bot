@@ -141,12 +141,66 @@ def _resolve_max_age(max_age_seconds: float | None, config: Any) -> float:
     return float(max_age_seconds)
 
 
+def resolve_timeframe_max_age(
+    timeframe: str,
+    max_age_seconds: float | None = None,
+    config: Any = None,
+) -> float:
+    """Calculate timeframe-aware maximum allowable data age in seconds.
+
+    Formula:
+        max_age = timeframe_seconds + max(300.0, 0.10 * timeframe_seconds)
+
+    Allows the natural interval duration of the completed candle plus a safety grace buffer.
+    If an explicit override `max_age_seconds` is provided, it is validated and returned directly.
+    If `config` has an explicit non-default `market_data_freshness_max_age_seconds` override
+    (i.e. != 300.0), that override is honored.
+
+    Args:
+        timeframe: Standard timeframe identifier (e.g. '5m', '15m', '1h', '4h').
+        max_age_seconds: Optional baseline max age override in seconds.
+        config: Optional AppConfig instance.
+
+    Returns:
+        Safe maximum age in seconds.
+    """
+    if max_age_seconds is not None:
+        if (
+            isinstance(max_age_seconds, bool)
+            or not isinstance(max_age_seconds, (int, float))
+            or max_age_seconds <= 0
+        ):
+            raise ValidationError(
+                f"max_age_seconds must be greater than zero, got {max_age_seconds}."
+            )
+        return float(max_age_seconds)
+
+    if config is not None:
+        cfg_val = getattr(config, "market_data_freshness_max_age_seconds", None)
+        if cfg_val is not None and cfg_val != 300.0:
+            if isinstance(cfg_val, bool) or not isinstance(cfg_val, (int, float)) or cfg_val <= 0:
+                raise ValidationError(
+                    f"market_data_freshness_max_age_seconds must be greater than zero, got {cfg_val}."
+                )
+            return float(cfg_val)
+
+    try:
+        tf_ms = timeframe_to_milliseconds(timeframe)
+        tf_sec = float(tf_ms) / 1000.0
+    except (ValidationError, KeyError):
+        return 300.0
+
+    grace = max(300.0, 0.10 * tf_sec)
+    return tf_sec + grace
+
+
 def check_candle_freshness(
     candle: Candle,
     max_age_seconds: float | None = None,
     reference_time_ms: int | None = None,
     *,
     config: Any = None,
+    timeframe_aware: bool = True,
 ) -> FreshnessReport:
     """Assess whether a single candle is sufficiently fresh for downstream analysis.
 
@@ -156,6 +210,7 @@ def check_candle_freshness(
             config.market_data_freshness_max_age_seconds if None.
         reference_time_ms: Optional explicit reference epoch ms (UTC). Defaults to current wall clock.
         config: Optional AppConfig instance used when max_age_seconds is None.
+        timeframe_aware: If True, calculates max age scaled to candle.timeframe + grace buffer.
 
     Returns:
         FreshnessReport detailing recency, age, and freshness decision.
@@ -166,7 +221,10 @@ def check_candle_freshness(
     if not isinstance(candle, Candle):
         raise ValidationError(f"Expected Candle instance, got {type(candle).__name__}.")
 
-    effective_max_age = _resolve_max_age(max_age_seconds, config)
+    if timeframe_aware:
+        effective_max_age = resolve_timeframe_max_age(candle.timeframe, max_age_seconds, config)
+    else:
+        effective_max_age = _resolve_max_age(max_age_seconds, config)
 
     if reference_time_ms is None:
         ref_ms = int(time.time() * 1000)
@@ -296,6 +354,7 @@ def check_candles_freshness(
     reference_time_ms: int | None = None,
     *,
     config: Any = None,
+    timeframe_aware: bool = True,
 ) -> FreshnessReport:
     """Assess whether a sequence of candles is fresh and contains no delayed updates.
 
@@ -304,11 +363,15 @@ def check_candles_freshness(
         max_age_seconds: Maximum allowed age of the latest candle (defaults to config).
         reference_time_ms: Optional explicit reference timestamp.
         config: Optional AppConfig instance.
+        timeframe_aware: If True, evaluates freshness scaled to candle timeframe.
 
     Returns:
         FreshnessReport for the candle sequence.
     """
-    effective_max_age = _resolve_max_age(max_age_seconds, config)
+    if timeframe_aware and candles:
+        effective_max_age = resolve_timeframe_max_age(candles[-1].timeframe, max_age_seconds, config)
+    else:
+        effective_max_age = _resolve_max_age(max_age_seconds, config)
 
     if reference_time_ms is None:
         ref_ms = int(time.time() * 1000)
@@ -335,9 +398,10 @@ def check_candles_freshness(
     latest_candle = candles[-1]
     return check_candle_freshness(
         latest_candle,
-        max_age_seconds=effective_max_age,
+        max_age_seconds=max_age_seconds,
         reference_time_ms=ref_ms,
         config=config,
+        timeframe_aware=timeframe_aware,
     )
 
 
@@ -347,6 +411,7 @@ def assert_candle_freshness(
     reference_time_ms: int | None = None,
     *,
     config: Any = None,
+    timeframe_aware: bool = True,
 ) -> FreshnessReport:
     """Validate freshness and raise StaleDataError if data is stale.
 
@@ -355,6 +420,7 @@ def assert_candle_freshness(
         max_age_seconds: Maximum permissible age in seconds (defaults to config threshold).
         reference_time_ms: Optional reference timestamp.
         config: Optional AppConfig instance.
+        timeframe_aware: If True, evaluates freshness scaled to candle timeframe.
 
     Returns:
         FreshnessReport if data is fresh.
@@ -368,6 +434,7 @@ def assert_candle_freshness(
             max_age_seconds=max_age_seconds,
             reference_time_ms=reference_time_ms,
             config=config,
+            timeframe_aware=timeframe_aware,
         )
     else:
         report = check_candles_freshness(
@@ -375,6 +442,7 @@ def assert_candle_freshness(
             max_age_seconds=max_age_seconds,
             reference_time_ms=reference_time_ms,
             config=config,
+            timeframe_aware=timeframe_aware,
         )
 
     if not report.is_fresh:

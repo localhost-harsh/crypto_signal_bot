@@ -8,6 +8,7 @@ from src.freshness import (
     assert_candle_freshness,
     check_candle_freshness,
     check_candles_freshness,
+    resolve_timeframe_max_age,
     timeframe_to_milliseconds,
 )
 from src.market_data import StaleDataError, ValidationError
@@ -301,3 +302,295 @@ def test_check_candle_freshness_boolean_max_age_raises_error():
     candle = _dummy_candle()
     with pytest.raises(ValidationError, match="max_age_seconds must be greater than zero"):
         check_candle_freshness(candle, max_age_seconds=True)
+
+
+# ==============================================================================
+# Milestone 22C-1: Timeframe-Aware Freshness & Boundary Tests
+# ==============================================================================
+
+def test_resolve_timeframe_max_age_audited_formula():
+    """Verify resolve_timeframe_max_age accurately applies tf_sec + max(300, 10% tf_sec)."""
+    # 5m: 300s + max(300, 30) = 600s
+    assert resolve_timeframe_max_age("5m") == 600.0
+    # 15m: 900s + max(300, 90) = 1200s
+    assert resolve_timeframe_max_age("15m") == 1200.0
+    # 1h: 3600s + max(300, 360) = 3960s
+    assert resolve_timeframe_max_age("1h") == 3960.0
+    # 4h: 14400s + max(300, 1440) = 15840s
+    assert resolve_timeframe_max_age("4h") == 15840.0
+    # 1m: 60s + max(300, 6) = 360s
+    assert resolve_timeframe_max_age("1m") == 360.0
+    # 1d: 86400s + max(300, 8640) = 95040s
+    assert resolve_timeframe_max_age("1d") == 95040.0
+
+
+def test_timeframe_aware_freshness_boundaries_5m():
+    """Boundary test for 5m candles: normal, boundary, just-over, future, clock-skew."""
+    # 5m candle: duration 300,000 ms. max_age = 600.0s (600,000 ms)
+    candle = _dummy_candle(timeframe="5m", open_time=0, close_time=299_999, is_closed=True)
+
+    # 1. Normal age: 150s after close
+    rep_normal = check_candle_freshness(candle, reference_time_ms=299_999 + 150_000)
+    assert rep_normal.is_fresh is True
+    assert rep_normal.age_seconds == 150.0
+    assert rep_normal.max_age_seconds == 600.0
+
+    # 2. Exact allowed boundary: age == 600.0s
+    rep_boundary = check_candle_freshness(candle, reference_time_ms=299_999 + 600_000)
+    assert rep_boundary.is_fresh is True
+    assert rep_boundary.age_seconds == 600.0
+    assert rep_boundary.max_age_seconds == 600.0
+
+    # 3. Just-over boundary: age == 600.001s (1ms past)
+    rep_stale = check_candle_freshness(candle, reference_time_ms=299_999 + 600_001)
+    assert rep_stale.is_fresh is False
+    assert round(rep_stale.age_seconds, 3) == 600.001
+    assert "stale" in rep_stale.reason.lower()
+    with pytest.raises(StaleDataError):
+        assert_candle_freshness(candle, reference_time_ms=299_999 + 600_001)
+
+    # 4. Clock skew / Future timestamp: 1ms before close_time
+    rep_skew = check_candle_freshness(candle, reference_time_ms=299_998)
+    assert rep_skew.is_fresh is False
+    assert rep_skew.age_seconds < 0.0
+    assert "clock skew" in rep_skew.reason.lower()
+
+
+def test_timeframe_aware_freshness_boundaries_15m():
+    """Boundary test for 15m candles: normal, boundary, just-over, future, clock-skew."""
+    # 15m candle: duration 900,000 ms. max_age = 1200.0s (1,200,000 ms)
+    candle = _dummy_candle(timeframe="15m", open_time=0, close_time=899_999, is_closed=True)
+
+    # 1. Normal age: 450s after close (would fail under old 300s limit!)
+    rep_normal = check_candle_freshness(candle, reference_time_ms=899_999 + 450_000)
+    assert rep_normal.is_fresh is True
+    assert rep_normal.age_seconds == 450.0
+    assert rep_normal.max_age_seconds == 1200.0
+
+    # 2. Exact allowed boundary: age == 1200.0s
+    rep_boundary = check_candle_freshness(candle, reference_time_ms=899_999 + 1_200_000)
+    assert rep_boundary.is_fresh is True
+    assert rep_boundary.age_seconds == 1200.0
+
+    # 3. Just-over boundary: age == 1200.001s (1ms past)
+    rep_stale = check_candle_freshness(candle, reference_time_ms=899_999 + 1_200_001)
+    assert rep_stale.is_fresh is False
+    assert round(rep_stale.age_seconds, 3) == 1200.001
+    with pytest.raises(StaleDataError):
+        assert_candle_freshness(candle, reference_time_ms=899_999 + 1_200_001)
+
+    # 4. Clock skew / Future timestamp: 1ms before close_time
+    rep_skew = check_candle_freshness(candle, reference_time_ms=899_998)
+    assert rep_skew.is_fresh is False
+    assert rep_skew.age_seconds < 0.0
+    assert "clock skew" in rep_skew.reason.lower()
+
+
+def test_timeframe_aware_freshness_boundaries_1h():
+    """Boundary test for 1h candles: normal, boundary, just-over, future, clock-skew."""
+    # 1h candle: duration 3,600,000 ms. max_age = 3960.0s (3,960,000 ms)
+    candle = _dummy_candle(timeframe="1h", open_time=0, close_time=3_599_999, is_closed=True)
+
+    # 1. Normal age: 1800s after close (would fail under old 300s limit!)
+    rep_normal = check_candle_freshness(candle, reference_time_ms=3_599_999 + 1_800_000)
+    assert rep_normal.is_fresh is True
+    assert rep_normal.age_seconds == 1800.0
+    assert rep_normal.max_age_seconds == 3960.0
+
+    # 2. Exact allowed boundary: age == 3960.0s
+    rep_boundary = check_candle_freshness(candle, reference_time_ms=3_599_999 + 3_960_000)
+    assert rep_boundary.is_fresh is True
+    assert rep_boundary.age_seconds == 3960.0
+
+    # 3. Just-over boundary: age == 3960.001s (1ms past)
+    rep_stale = check_candle_freshness(candle, reference_time_ms=3_599_999 + 3_960_001)
+    assert rep_stale.is_fresh is False
+    assert round(rep_stale.age_seconds, 3) == 3960.001
+    with pytest.raises(StaleDataError):
+        assert_candle_freshness(candle, reference_time_ms=3_599_999 + 3_960_001)
+
+    # 4. Clock skew / Future timestamp: 1ms before close_time
+    rep_skew = check_candle_freshness(candle, reference_time_ms=3_599_998)
+    assert rep_skew.is_fresh is False
+    assert rep_skew.age_seconds < 0.0
+    assert "clock skew" in rep_skew.reason.lower()
+
+
+def test_timeframe_aware_freshness_boundaries_4h():
+    """Boundary test for 4h candles: normal, boundary, just-over, future, clock-skew."""
+    # 4h candle: duration 14,400,000 ms. max_age = 15840.0s (15,840,000 ms)
+    candle = _dummy_candle(timeframe="4h", open_time=0, close_time=14_399_999, is_closed=True)
+
+    # 1. Normal age: 7200s after close (would fail under old 300s limit!)
+    rep_normal = check_candle_freshness(candle, reference_time_ms=14_399_999 + 7_200_000)
+    assert rep_normal.is_fresh is True
+    assert rep_normal.age_seconds == 7200.0
+    assert rep_normal.max_age_seconds == 15840.0
+
+    # 2. Exact allowed boundary: age == 15840.0s
+    rep_boundary = check_candle_freshness(candle, reference_time_ms=14_399_999 + 15_840_000)
+    assert rep_boundary.is_fresh is True
+    assert rep_boundary.age_seconds == 15840.0
+
+    # 3. Just-over boundary: age == 15840.001s (1ms past)
+    rep_stale = check_candle_freshness(candle, reference_time_ms=14_399_999 + 15_840_001)
+    assert rep_stale.is_fresh is False
+    assert round(rep_stale.age_seconds, 3) == 15840.001
+    with pytest.raises(StaleDataError):
+        assert_candle_freshness(candle, reference_time_ms=14_399_999 + 15_840_001)
+
+    # 4. Clock skew / Future timestamp: 1ms before close_time
+    rep_skew = check_candle_freshness(candle, reference_time_ms=14_399_998)
+    assert rep_skew.is_fresh is False
+    assert rep_skew.age_seconds < 0.0
+    assert "clock skew" in rep_skew.reason.lower()
+
+
+def test_freshness_user_override_interactions():
+    """Verify precedence: explicit argument > custom config override > timeframe-aware default."""
+    from src.config import AppConfig
+
+    candle_1h = _dummy_candle(timeframe="1h", open_time=0, close_time=3_599_999, is_closed=True)
+
+    # 1. Explicit max_age_seconds argument overrides timeframe formula
+    rep_explicit = check_candle_freshness(
+        candle_1h,
+        max_age_seconds=45.0,
+        reference_time_ms=3_599_999 + 40_000,
+    )
+    assert rep_explicit.is_fresh is True
+    assert rep_explicit.max_age_seconds == 45.0
+
+    rep_explicit_stale = check_candle_freshness(
+        candle_1h,
+        max_age_seconds=45.0,
+        reference_time_ms=3_599_999 + 50_000,
+    )
+    assert rep_explicit_stale.is_fresh is False
+    assert rep_explicit_stale.max_age_seconds == 45.0
+
+    # 2. Custom AppConfig override overrides timeframe formula when max_age_seconds is None
+    custom_cfg = AppConfig(market_data_freshness_max_age_seconds=120.0)
+    rep_custom_cfg = check_candle_freshness(
+        candle_1h,
+        reference_time_ms=3_599_999 + 100_000,
+        config=custom_cfg,
+    )
+    assert rep_custom_cfg.is_fresh is True
+    assert rep_custom_cfg.max_age_seconds == 120.0
+
+    rep_custom_cfg_stale = check_candle_freshness(
+        candle_1h,
+        reference_time_ms=3_599_999 + 130_000,
+        config=custom_cfg,
+    )
+    assert rep_custom_cfg_stale.is_fresh is False
+    assert rep_custom_cfg_stale.max_age_seconds == 120.0
+
+    # 3. Default AppConfig (300.0) yields to timeframe-aware formula
+    default_cfg = AppConfig(market_data_freshness_max_age_seconds=300.0)
+    rep_default_cfg = check_candle_freshness(
+        candle_1h,
+        reference_time_ms=3_599_999 + 1_800_000,
+        config=default_cfg,
+    )
+    assert rep_default_cfg.is_fresh is True
+    assert rep_default_cfg.max_age_seconds == 3960.0
+
+
+def test_closed_candle_rule_and_lookahead_prevention():
+    """Verify unclosed candles are strictly rejected to prevent lookahead bias."""
+    from src.signals import SignalEngine
+    from src.analysis import MarketAnalysisSnapshot, MACDValue, REGIME_BULLISH
+
+    # An unclosed candle even with zero elapsed age must raise ValidationError
+    unclosed_candle = _dummy_candle(
+        symbol="BTCUSDT",
+        timeframe="1h",
+        open_time=0,
+        close_time=3_599_999,
+        is_closed=False,
+    )
+    snapshot = MarketAnalysisSnapshot(
+        symbol="BTCUSDT",
+        timeframe="1h",
+        timestamp=3_599_999,
+        latest_close=102.0,
+        sma={20: 100.0, 50: 98.0},
+        ema={12: 101.0, 26: 99.0},
+        rsi=55.0,
+        macd=MACDValue(macd=1.0, signal=0.5, histogram=0.5),
+        atr=2.0,
+        trend_regime=REGIME_BULLISH,
+        summary="Test Bullish",
+    )
+
+    engine = SignalEngine(timeframe_aware_freshness=True)
+
+    # evaluate_snapshot must reject unclosed candle with ValidationError
+    with pytest.raises(ValidationError, match="unclosed candle"):
+        engine.evaluate_snapshot(snapshot, unclosed_candle, reference_time_ms=3_599_999)
+
+    # Forming candle evaluated via check_candle_freshness flags is_forming=True
+    forming_rep = check_candle_freshness(unclosed_candle, reference_time_ms=1_000_000)
+    assert forming_rep.is_forming is True
+
+
+def test_signal_engine_multi_timeframe_evaluation():
+    """Verify SignalEngine evaluates multi-timeframe candles (5m, 15m, 1h, 4h) at normal ages."""
+    from src.signals import SignalEngine
+    from src.analysis import MarketAnalysisSnapshot, MACDValue, REGIME_BULLISH
+
+    engine = SignalEngine(timeframe_aware_freshness=True)
+
+    cases = [
+        ("5m", 299_999, 150_000),      # 150s age on 5m
+        ("15m", 899_999, 500_000),     # 500s age on 15m (>300s!)
+        ("1h", 3_599_999, 1_800_000),   # 1800s age on 1h (>300s!)
+        ("4h", 14_399_999, 7_200_000),  # 7200s age on 4h (>300s!)
+    ]
+
+    for tf, close_ms, delay_ms in cases:
+        candle = _dummy_candle(
+            symbol="BTCUSDT",
+            timeframe=tf,
+            open_time=0,
+            close_time=close_ms,
+            is_closed=True,
+        )
+        snap = MarketAnalysisSnapshot(
+            symbol="BTCUSDT",
+            timeframe=tf,
+            timestamp=close_ms,
+            latest_close=102.0,
+            sma={20: 100.0, 50: 98.0},
+            ema={12: 101.0, 26: 99.0},
+            rsi=55.0,
+            macd=MACDValue(macd=1.0, signal=0.5, histogram=0.5),
+            atr=2.0,
+            trend_regime=REGIME_BULLISH,
+            summary=f"Bullish {tf}",
+        )
+        ref_time = close_ms + delay_ms
+        sig = engine.evaluate_snapshot(snap, candle, reference_time_ms=ref_time)
+        assert sig.symbol == "BTCUSDT"
+        assert sig.timeframe == tf
+
+    # If an engine explicitly configures max_data_age_seconds=300.0, 1h candle at 1800s must fail
+    strict_engine = SignalEngine(max_data_age_seconds=300.0)
+    c_1h = _dummy_candle(timeframe="1h", open_time=0, close_time=3_599_999, is_closed=True)
+    snap_1h = MarketAnalysisSnapshot(
+        symbol="BTCUSDT",
+        timeframe="1h",
+        timestamp=3_599_999,
+        latest_close=102.0,
+        sma={20: 100.0, 50: 98.0},
+        ema={12: 101.0, 26: 99.0},
+        rsi=55.0,
+        macd=MACDValue(macd=1.0, signal=0.5, histogram=0.5),
+        atr=2.0,
+        trend_regime=REGIME_BULLISH,
+        summary="Bullish 1h",
+    )
+    with pytest.raises(StaleDataError):
+        strict_engine.evaluate_snapshot(snap_1h, c_1h, reference_time_ms=3_599_999 + 1_800_000)

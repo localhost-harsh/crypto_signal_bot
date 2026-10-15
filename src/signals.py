@@ -20,6 +20,7 @@ from src.analysis import (
     MarketAnalyzer,
 )
 from src.candlestick import Candle
+from src.formatting import format_atr, format_macd, format_price, format_rsi
 from src.freshness import assert_candle_freshness
 from src.indicators import MACDValue
 from src.market_data import ValidationError
@@ -90,6 +91,7 @@ class SignalEngine:
         rsi_overbought: float = 70.0,
         rsi_oversold: float = 30.0,
         max_data_age_seconds: float | None = None,
+        timeframe_aware_freshness: bool = True,
     ) -> None:
         """Initialize signal engine with validated parameters.
 
@@ -97,8 +99,9 @@ class SignalEngine:
             analyzer: Optional MarketAnalyzer instance. Defaults to MarketAnalyzer().
             rsi_overbought: Overbought RSI upper threshold (default: 70.0).
             rsi_oversold: Oversold RSI lower threshold (default: 30.0).
-            max_data_age_seconds: Optional max candle age in seconds. Defaults to
-                config.market_data_freshness_max_age_seconds (300.0s).
+            max_data_age_seconds: Optional max candle age in seconds. Defaults to None
+                (evaluating timeframe-aware maximum age based on candle timeframe).
+            timeframe_aware_freshness: If True, scales allowable candle age by timeframe interval. Defaults to True.
 
         Raises:
             ValidationError: On non-numeric, boolean, non-finite, or invalid RSI/age parameters.
@@ -136,6 +139,7 @@ class SignalEngine:
 
         self.rsi_overbought = f_ob
         self.rsi_oversold = f_os
+        self.timeframe_aware_freshness = bool(timeframe_aware_freshness)
 
         # Validate max_data_age_seconds if specified
         if max_data_age_seconds is not None:
@@ -322,6 +326,7 @@ class SignalEngine:
             latest_candle,
             max_age_seconds=self.max_data_age_seconds,
             reference_time_ms=reference_time_ms,
+            timeframe_aware=self.timeframe_aware_freshness,
         )
 
         # 4. Structural validation vs Completeness
@@ -415,7 +420,7 @@ class SignalEngine:
                 timeframe=snapshot.timeframe,
                 timestamp=snapshot.timestamp,
                 signal=SIGNAL_HOLD,
-                rationale=f"Zero market volatility detected (ATR is {atr:.8f} <= 1e-12); signal defaults to HOLD.",
+                rationale=f"Zero market volatility detected (ATR is {format_atr(atr)} <= 1e-12); signal defaults to HOLD.",
                 indicators=MappingProxyType(indicators_map),
             )
 
@@ -458,10 +463,10 @@ class SignalEngine:
                     timestamp=snapshot.timestamp,
                     signal=SIGNAL_BUY,
                     rationale=(
-                        f"Bullish signal generated: regime BULLISH, price ({latest_close:.2f}) > SMA{self.slow_sma_period} ({slow_sma:.2f}), "
-                        f"SMA{self.fast_sma_period} ({fast_sma:.2f}) > SMA{self.slow_sma_period}, "
-                        f"MACD histogram ({hist_val:.4f}) > 0, "
-                        f"RSI ({rsi:.1f}) in buy zone (50.0, {self.rsi_overbought:.1f}]."
+                        f"Bullish signal generated: regime BULLISH, price ({format_price(latest_close)}) > SMA{self.slow_sma_period} ({format_price(slow_sma)}), "
+                        f"SMA{self.fast_sma_period} ({format_price(fast_sma)}) > SMA{self.slow_sma_period}, "
+                        f"MACD histogram ({format_macd(hist_val)}) > 0, "
+                        f"RSI ({format_rsi(rsi)}) in buy zone (50.0, {self.rsi_overbought:.1f}]."
                     ),
                     indicators=MappingProxyType(indicators_map),
                 )
@@ -471,7 +476,7 @@ class SignalEngine:
                     timeframe=snapshot.timeframe,
                     timestamp=snapshot.timestamp,
                     signal=SIGNAL_HOLD,
-                    rationale=f"Bullish trend detected, but RSI ({rsi:.1f}) is in overbought territory (>{self.rsi_overbought:.1f}); holding entry.",
+                    rationale=f"Bullish trend detected, but RSI ({format_rsi(rsi)}) is in overbought territory (>{self.rsi_overbought:.1f}); holding entry.",
                     indicators=MappingProxyType(indicators_map),
                 )
             if math.isclose(rsi, 50.0, abs_tol=1e-12):
@@ -480,7 +485,7 @@ class SignalEngine:
                     timeframe=snapshot.timeframe,
                     timestamp=snapshot.timestamp,
                     signal=SIGNAL_HOLD,
-                    rationale=f"RSI ({rsi:.1f}) is at the neutral midpoint (50.0); no directional momentum.",
+                    rationale=f"RSI ({format_rsi(rsi)}) is at the neutral midpoint (50.0); no directional momentum.",
                     indicators=MappingProxyType(indicators_map),
                 )
             return TradingSignal(
@@ -507,10 +512,10 @@ class SignalEngine:
                     timestamp=snapshot.timestamp,
                     signal=SIGNAL_SELL,
                     rationale=(
-                        f"Bearish signal generated: regime BEARISH, price ({latest_close:.2f}) < SMA{self.slow_sma_period} ({slow_sma:.2f}), "
-                        f"SMA{self.fast_sma_period} ({fast_sma:.2f}) < SMA{self.slow_sma_period}, "
-                        f"MACD histogram ({hist_val:.4f}) < 0, "
-                        f"RSI ({rsi:.1f}) in sell zone [{self.rsi_oversold:.1f}, 50.0)."
+                        f"Bearish signal generated: regime BEARISH, price ({format_price(latest_close)}) < SMA{self.slow_sma_period} ({format_price(slow_sma)}), "
+                        f"SMA{self.fast_sma_period} ({format_price(fast_sma)}) < SMA{self.slow_sma_period}, "
+                        f"MACD histogram ({format_macd(hist_val)}) < 0, "
+                        f"RSI ({format_rsi(rsi)}) in sell zone [{self.rsi_oversold:.1f}, 50.0)."
                     ),
                     indicators=MappingProxyType(indicators_map),
                 )
@@ -520,7 +525,7 @@ class SignalEngine:
                     timeframe=snapshot.timeframe,
                     timestamp=snapshot.timestamp,
                     signal=SIGNAL_HOLD,
-                    rationale=f"Bearish trend detected, but RSI ({rsi:.1f}) is in oversold territory (<{self.rsi_oversold:.1f}); holding exit.",
+                    rationale=f"Bearish trend detected, but RSI ({format_rsi(rsi)}) is in oversold territory (<{self.rsi_oversold:.1f}); holding exit.",
                     indicators=MappingProxyType(indicators_map),
                 )
             if math.isclose(rsi, 50.0, abs_tol=1e-12):
@@ -529,7 +534,7 @@ class SignalEngine:
                     timeframe=snapshot.timeframe,
                     timestamp=snapshot.timestamp,
                     signal=SIGNAL_HOLD,
-                    rationale=f"RSI ({rsi:.1f}) is at the neutral midpoint (50.0); no directional momentum.",
+                    rationale=f"RSI ({format_rsi(rsi)}) is at the neutral midpoint (50.0); no directional momentum.",
                     indicators=MappingProxyType(indicators_map),
                 )
             return TradingSignal(

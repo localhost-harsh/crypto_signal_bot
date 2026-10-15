@@ -728,6 +728,38 @@ class BinanceMarketDataClient:
 
         return parse_multiple_tickers_response(payload, normalized_symbols)
 
+    def get_exchange_info(self, permissions: str = "SPOT") -> dict[str, Any]:
+        """Fetch exchange trading rules and symbol information from Binance public API."""
+        url = f"{self.config.binance_public_base_url}/api/v3/exchangeInfo"
+        params = {"permissions": permissions} if permissions else None
+        response = self._get_with_retry(
+            url=url,
+            params=params,
+            identifier="exchangeInfo",
+        )
+        try:
+            return response.json()
+        except (ValueError, requests.exceptions.JSONDecodeError) as exc:
+            raise ValidationError(
+                f"Malformed JSON received for exchangeInfo: {response.text[:200]}"
+            ) from exc
+
+    def get_24h_ticker(self, symbol: str | None = None) -> list[dict[str, Any]] | dict[str, Any]:
+        """Fetch 24-hour rolling window price change statistics from Binance public API."""
+        url = f"{self.config.binance_public_base_url}/api/v3/ticker/24hr"
+        params = {"symbol": validate_symbol(symbol)} if symbol else None
+        response = self._get_with_retry(
+            url=url,
+            params=params,
+            identifier=f"ticker_24hr_{symbol}" if symbol else "ticker_24hr",
+        )
+        try:
+            return response.json()
+        except (ValueError, requests.exceptions.JSONDecodeError) as exc:
+            raise ValidationError(
+                f"Malformed JSON received for ticker/24hr: {response.text[:200]}"
+            ) from exc
+
     def _handle_http_status(self, response: requests.Response, identifier: str) -> None:
         """Inspect HTTP response status code and raise appropriate domain exceptions."""
         status = response.status_code

@@ -35,6 +35,15 @@ When reporting and resolving bugs, use the following standard structure:
 | `BUG-20261011-07` | 2026-10-11 | Missing `Sequence` import in `tests/test_monte_carlo.py` caused unbound name in type hints | Low | `Resolved` | `tests/test_monte_carlo.py::test_monte_carlo_test_module_annotations_resolve` |
 | `BUG-20261011-08` | 2026-10-11 | Mismatched constructor argument names and zero-trade inaccuracy in `README.md` Monte Carlo documentation | Low | `Resolved` | *Documentation corrected* |
 | `BUG-20261012-01` | 2026-10-12 | In-process module reload mutated exception classes and `__file__`, causing order-dependent delivery test crashes | Medium | `Resolved` | `tests/test_telegram_notifier.py` & `tests/test_scanner_runner.py` bidirectional order test |
+| `BUG-20261014-01` | 2026-10-14 | Re-scanning existing closed candle duplicates `bars_observed` and can falsely force premature expiry | High | `Resolved` | `tests/test_forward_tracking.py::test_idempotent_candle_progression_no_duplicate_bars` |
+| `BUG-20261014-02` | 2026-10-14 | Concurrent scanner invocations risk race conditions and SQLite database locks | High | `Resolved` | `tests/test_scanner_runner.py::test_scanner_runner_acquires_and_releases_sqlite_process_lock` |
+| `BUG-20261014-03` | 2026-10-14 | Telegram long-polling lacks distinct timeout classification and delays shutdown during backoff | Medium | `Resolved` | `tests/test_telegram_commands.py::test_poll_once_timeout_does_not_increment_consecutive_errors` |
+| `BUG-20261014-04` | 2026-10-14 | Delisted or suspended symbols in active portfolio crash scanner or freeze position in ACTIVE status | Medium | `Resolved` | `tests/test_forward_tracking.py::test_expire_delisted_symbol_active_position` |
+| `BUG-20261014-05` | 2026-10-14 | Audit summary hardcoded TP1 as win and SL as loss, omitting TP2, TP3, and misclassifying negative TP / positive SL | Medium | `Resolved` | `tests/test_protocol_audit.py::test_audit_summary_win_rate_reporting_regression` |
+| `BUG-20261015-01` | 2026-10-15 | Stream reconciliation lacked monotonic ordering, allowed non-aligned step, missed interior gaps, and unsorted delivery | High | `Resolved` | `tests/test_websocket_stream_manager.py::test_reconcile_interior_gap_fails_gracefully` |
+| `BUG-20261015-02` | 2026-10-15 | Queue overflow dropped candles without blocking downstream delivery or notifying provider | Critical | `Resolved` | `tests/test_websocket_stream_manager.py::test_overflow_blocks_delivery_until_reconciled` |
+| `BUG-20261015-03` | 2026-10-15 | Task cancellation during REST recovery left subscription stranded in RECONCILING state | Medium | `Resolved` | `tests/test_websocket_adversarial.py::test_adv_23_cancellation_during_rest_recovery` |
+| `BUG-20261015-04` | 2026-10-15 | Strict `isinstance` check in `MarketScanner` blocked injection of compliant `UnifiedMarketDataProvider` | Medium | `Resolved` | `tests/test_websocket_scanner_integration.py::test_integration_8_scanner_deduplicator_with_provider` |
 
 ---
 
@@ -160,6 +169,159 @@ When reporting and resolving bugs, use the following standard structure:
 - **Description**: When executing `pytest tests/test_telegram_notifier.py tests/test_scanner_runner.py`, delivery failure tests in `tests/test_scanner_runner.py` (`test_telegram_integration_delivery_failure_is_observable` and `test_telegram_integration_delivery_failure_rolls_back_deduplication`) crashed with an uncaught `TelegramNetworkError` / `TelegramServerError`. Furthermore, running `test_telegram_notifier.py` standalone caused pytest collection errors due to `__file__` attribute mismatch.
 - **Root Cause**: `test_import_has_no_network_requests` in `tests/test_telegram_notifier.py` called `importlib.reload(src.telegram_notifier)`. In Python, reloading re-executes class statements, creating new class identities for `TelegramDeliveryError`, `TelegramNetworkError`, and `TelegramServerError`. The test also ran `for attr in dir(reloaded): setattr(this_mod, attr, ...)`, overwriting `this_mod.__file__` with `src/telegram_notifier.py`. Later, `test_module_import_has_no_side_effects` in `tests/test_scanner_runner.py` reloaded `src.scanner_runner`, causing `ScannerRunner.run()` to catch the reloaded `TelegramDeliveryError`, while test doubles raised pre-reload exception instances imported at collection time. Because cross-reload exception classes share no subclass relationship, `except TelegramDeliveryError:` failed to catch the exception.
 - **Fix Summary**: Refactored `test_import_has_no_network_requests` in `tests/test_telegram_notifier.py` and `test_module_import_has_no_side_effects` in `tests/test_scanner_runner.py` to test import-time behavior in isolated subprocesses using `subprocess.run([sys.executable, "-c", ...])`, matching the established project pattern in `tests/test_logging_config.py::test_zero_import_time_side_effects`. This completely eliminates in-process module reloading, avoids dunder attribute corruption, and guarantees order-independent test isolation.
+
+---
+
+### `[BUG-20261014-01]` Re-Scanning Existing Closed Candle Duplicates `bars_observed` and Induces Premature Expiry
+
+- **Status**: `Resolved`
+- **Severity**: `High`
+- **Reported Date**: 2026-10-14
+- **Resolved Date**: 2026-10-14
+- **Affected Component**: `src/forward_tracking.py` (`update_outcomes`), `src/candlestick.py` (`TIMEFRAME_TO_MS`)
+- **Description**: When the scanner was re-run within the same candle period or replays past candles, `update_outcomes()` incremented `bars_observed` on every invocation regardless of whether the closed candle had already been evaluated. This artificially accelerated position aging, potentially triggering premature `EXPIRED` status before 48 unique closed candles had elapsed in real market time.
+- **Root Cause**: Open positions lacked a durable high-water-mark tracking the close timestamp of the most recently evaluated candle.
+- **Fix Summary**: Added `last_observed_candle_close_ms` and `baseline_last_observed_candle_close_ms` to `ForwardTrackedRecord`. Persisted inside `execution_assumptions` JSON column for zero SQLite schema changes. In `update_outcomes()`, sorted candles chronologically and filtered out any candle with `close_time <= last_observed_candle_close_ms`. Added backward-compatibility derivation for historical records.
+- **Regression Test**: `tests/test_forward_tracking.py::test_idempotent_candle_progression_no_duplicate_bars` and `tests/test_scanner_subprocess_e2e.py`.
+
+---
+
+### `[BUG-20261014-02]` Concurrent Scanner Invocations Risk Race Conditions and SQLite Database Locks
+
+- **Status**: `Resolved`
+- **Severity**: `High`
+- **Reported Date**: 2026-10-14
+- **Resolved Date**: 2026-10-14
+- **Affected Component**: `src/scanner_runner.py` (`run`, `main`), `src/paper_portfolio.py` (`StateFileLock`), `.gitignore`
+- **Description**: If an operator or automated cron job triggered a scanner pass while a prior instance was actively running against `forward_tracking.db`, both instances wrote concurrently, causing database lock contention (`sqlite3.OperationalError: database is locked`), interleaved outcomes, or duplicate evaluation processing.
+- **Root Cause**: `ScannerRunner` lacked process-level advisory locking for SQLite databases.
+- **Fix Summary**: Integrated `StateFileLock(f"{db_path}.lock")` into `ScannerRunner.run()`. The advisory lock is acquired prior to the scan loop and released cleanly in `finally:` and `close()`. Contention raises `PortfolioLockError` which maps to CLI exit code 1. Stale locks automatically clear on process termination. Added `*.lock` to `.gitignore`.
+- **Regression Test**: `tests/test_scanner_runner.py::test_scanner_runner_acquires_and_releases_sqlite_process_lock`, `test_scanner_runner_sqlite_lock_contention_raises_portfolio_lock_error`, `test_scanner_runner_main_sqlite_lock_contention_exits_code_1`, and `tests/test_scanner_subprocess_e2e.py`.
+
+---
+
+### `[BUG-20261014-03]` Telegram Long-Polling Lacks Timeout Classification and Delays Shutdown During Backoff
+
+- **Status**: `Resolved`
+- **Severity**: `Medium`
+- **Reported Date**: 2026-10-14
+- **Resolved Date**: 2026-10-14
+- **Affected Component**: `src/telegram_notifier.py` (`get_updates`, `TelegramTimeoutError`, `TelegramConnectionResetError`), `src/telegram_commands.py` (`poll_once`, `TelegramCommandListener.run`)
+- **Description**: Telegram long-polling requests did not separate connection timeouts from read timeouts, causing expected read timeouts during quiet polling intervals to be logged as errors and trip consecutive error thresholds. Furthermore, backoff sleep used `time.sleep()`, blocking prompt listener shutdown on SIGINT/stop signal.
+- **Root Cause**: Monolithic timeout parameter passed to network requests; non-interruptible sleep in listener poll loop; missing error subclasses.
+- **Fix Summary**: Created `TelegramTimeoutError` and `TelegramConnectionResetError`. Separated timeouts into `(connect_timeout, read_timeout)`. In `poll_once()`, expected long-poll read timeouts are caught and logged at DEBUG level without incrementing consecutive error counts. Connection resets log distinct warnings with backoff. Listener sleep replaced by `_stop_event.wait(backoff)` for instantaneous cooperative shutdown.
+- **Regression Test**: `tests/test_telegram_commands.py::test_poll_once_timeout_does_not_increment_consecutive_errors`, `test_poll_once_connection_reset_increments_consecutive_errors`, `test_poll_once_unknown_error_increments_consecutive_errors`, `test_listener_graceful_shutdown_during_backoff`.
+
+---
+
+### `[BUG-20261014-04]` Delisted or Suspended Symbols in Active Portfolio Crash Scanner or Freeze Positions
+
+- **Status**: `Resolved`
+- **Severity**: `Medium`
+- **Reported Date**: 2026-10-14
+- **Resolved Date**: 2026-10-14
+- **Affected Component**: `src/forward_tracking.py` (`expire_delisted_symbol`), `src/scanner_runner.py` (`process_forward_tracking_outcomes`)
+- **Description**: When a tracked symbol was delisted or suspended on Binance Spot, candlestick queries returned `SymbolNotFoundError` (HTTP 400 / Binance error `-1121`). Previously, this unhandled exception either crashed the scanner cycle or left the position permanently frozen in `ACTIVE` status without exit pricing.
+- **Root Cause**: Scanner lacked dedicated outcome handling for permanent symbol delisting vs transient network errors.
+- **Fix Summary**: Added `mgr.expire_delisted_symbol(symbol)` which transitions active positions to `status = EXPIRED`, `outcome = EXPIRED_DELISTED`, leaves `exit_price = None` and `gross_pnl = None` (preventing fictitious price fabrication), and charges only the entry fee (`fees_paid = entry_fee`, `net_pnl = -entry_fee`). `ScannerRunner.process_forward_tracking_outcomes()` catches `SymbolNotFoundError` specifically, while transient network errors leave positions active.
+- **Regression Test**: `tests/test_forward_tracking.py::test_expire_delisted_symbol_active_position`, `test_expire_delisted_symbol_pending_position`, and `tests/test_scanner_runner.py::test_process_forward_tracking_outcomes_handles_symbol_not_found`.
+
+---
+
+### `[BUG-20261014-05]` Protocol Audit Summary Hardcoded Outcome Matching Misclassified Win/Loss Metrics
+
+- **Status**: `Resolved`
+- **Severity**: `Medium`
+- **Reported Date**: 2026-10-14
+- **Resolved Date**: 2026-10-14
+- **Affected Component**: `scripts/audit_protocol.py` (`compute_sample_and_duration_progress.get_portfolio_stats`)
+- **Description**: `scripts/audit_protocol.py --summary` used hardcoded string checks `if r["outcome"] == "TP1_HIT": wins += cnt` and `elif r["outcome"] == "SL_HIT": losses += cnt`. This omitted valid winning trades with `TP2_HIT` or `TP3_HIT` from the win count, misclassified fee-heavy `TP1_HIT` trades with negative net P&L as wins, misclassified trailing `SL_HIT` trades with positive net P&L as losses, and failed to account for breakeven or unknown P&L trades.
+- **Root Cause**: Categorization by outcome text label rather than realized net P&L value, diverging from the authoritative rule in `src/forward_tracking.py:_calculate_cohort_metrics`.
+- **Fix Summary**: Refactored `get_portfolio_stats` in `scripts/audit_protocol.py` to classify wins and losses strictly by net P&L: `net_pnl > 0.0` as wins, `net_pnl < 0.0` as losses, `net_pnl == 0.0` as breakeven, and `net_pnl is None` as unknown P&L. Completed trade counts now strictly match `_calculate_cohort_metrics`.
+- **Regression Test**: `tests/test_protocol_audit.py::test_audit_summary_win_rate_reporting_regression` and `tests/test_protocol_audit.py::test_audit_summary_matches_authoritative_cohort_metrics`.
+
+---
+
+### `[BUG-20261015-01]` Stream Reconciliation Lacked Monotonic Chronology and Allowed Interior Gaps
+
+- **Status**: `Resolved`
+- **Severity**: `High`
+- **Reported Date**: 2026-10-15
+- **Resolved Date**: 2026-10-15
+- **Affected Component**: `src/websocket_stream_manager.py` (`MultiSymbolStreamManager.reconcile_stream`)
+- **Description**: Stream reconciliation did not enforce input ordering from the REST client, rejected valid epoch 0 timestamps (`open_time == 0`), missed interior gaps between returned candles, did not validate timeframe alignment, and did not re-sequence recovered candles chronologically with candles queued post-gap.
+- **Root Cause**: Reliance on unsorted concatenation and absence of pairwise delta alignment checks against timeframe duration.
+- **Fix Summary**: Enforced monotonic ordering in returned batches (`c.open_time <= last_t`), allowed `open_time == 0`, computed expected step alignment returning `GapRecoveryStatus.UNALIGNED` on mismatch, detected interior gaps returning `GapRecoveryStatus.INCOMPLETE`, and sorted combined post-gap candles before delivering them to the consumer queue.
+- **Regression Test**: `tests/test_websocket_stream_manager.py::test_reconcile_interior_gap_fails_gracefully`, `test_reconcile_unaligned_timestamps_fails_gracefully`, and `tests/test_websocket_adversarial.py::test_adv_6_missing_candle_inside_rest_recovery_response`.
+
+---
+
+### `[BUG-20261015-02]` Queue Overflow Permitted Consumption Across Data Gaps
+
+- **Status**: `Resolved`
+- **Severity**: `Critical`
+- **Reported Date**: 2026-10-15
+- **Resolved Date**: 2026-10-15
+- **Affected Component**: `src/websocket_stream_manager.py` & `src/unified_market_data.py`
+- **Description**: When the bounded stream queue overflowed and dropped candles, downstream consumers could continue reading candles across the unrecovered gap. Furthermore, `UnifiedMarketDataProvider` did not inspect stream-level reconciliation state during candle requests, risking serving broken time series to the scanner.
+- **Root Cause**: Missing delivery barriers in `get_candle` and missing stream-level reconciliation checks in `UnifiedMarketDataProvider._check_stream_health`.
+- **Fix Summary**: Introduced `StreamReconciliationState` enum (`SYNCHRONIZED`, `RECONCILIATION_REQUIRED`, `RECONCILING`). Blocked `get_candle` from releasing candles while reconciliation is required; added `FallbackReason.STREAM_UNRECONCILED` and `STREAM_DEGRADED` fallback triggers in `UnifiedMarketDataProvider`.
+- **Regression Test**: `tests/test_websocket_stream_manager.py::test_overflow_blocks_delivery_until_reconciled` and `tests/test_websocket_adversarial.py::test_adv_3_queue_overflow_followed_by_successful_recovery`.
+
+---
+
+### `[BUG-20261015-03]` Task Cancellation During Reconciliation Left Stream Stranded
+
+- **Status**: `Resolved`
+- **Severity**: `Medium`
+- **Reported Date**: 2026-10-15
+- **Resolved Date**: 2026-10-15
+- **Affected Component**: `src/websocket_stream_manager.py` (`reconcile_stream`)
+- **Description**: Cancelling a task executing `reconcile_stream` bypassed the generic `except Exception` handler, leaving the subscription permanently stranded in `StreamReconciliationState.RECONCILING`.
+- **Root Cause**: `asyncio.CancelledError` inherits from `BaseException` rather than `Exception` in modern Python.
+- **Fix Summary**: Added an explicit `except asyncio.CancelledError:` block that resets `reconciliation_state` back to `RECONCILIATION_REQUIRED` inside the lock before propagating the cancellation. Added cooperative `await asyncio.sleep(0)` yield.
+- **Regression Test**: `tests/test_websocket_adversarial.py::test_adv_23_cancellation_during_rest_recovery`.
+
+---
+
+### `[BUG-20261015-04]` Inflexible Type Checking in MarketScanner Blocked Unified Provider
+
+- **Status**: `Resolved`
+- **Severity**: `Medium`
+- **Reported Date**: 2026-10-15
+- **Resolved Date**: 2026-10-15
+- **Affected Component**: `src/scanner.py` (`MarketScanner.__init__`)
+- **Description**: `MarketScanner` enforced strict `isinstance(candlestick_client, CandlestickClient)` validation, preventing dependency injection of the compliant `UnifiedMarketDataProvider` adapter.
+- **Root Cause**: Rigid nominal type assertion rather than structural interface validation.
+- **Fix Summary**: Permitted any candlestick client object implementing a callable `get_candles` method while maintaining strict error handling for non-compliant objects.
+- **Regression Test**: `tests/test_websocket_scanner_integration.py::test_integration_8_scanner_deduplicator_with_provider`.
+
+### `[BUG-20261015-05]` Partial Initialization Cleanup Double-Closed REST Base Client in `create_scanner_runner`
+
+- **Status**: `Resolved`
+- **Severity**: `Medium`
+- **Reported Date**: 2026-10-15
+- **Resolved Date**: 2026-10-15
+- **Affected Component**: `src/scanner_runner.py` (`create_scanner_runner`)
+- **Description**: When downstream initialization failed in `create_scanner_runner` (e.g., during `MarketScanner` instantiation), the exception handler invoked both `rest_base.close()` and `resolved_client.close()`. Because `resolved_client` (`UnifiedMarketDataProvider`) delegates its `.close()` to `self._rest_client` (`rest_base`), `rest_base.close()` was executed twice on the same instance.
+- **Root Cause**: Unconditional sequential closing of both adapter and adaptee instances.
+- **Fix Summary**: Updated error cleanup to close `resolved_client` if present, falling back to closing `rest_base` only if `resolved_client` was not constructed.
+- **Regression Test**: `tests/test_scanner_lifecycle.py::test_partial_initialization_cleanup_in_create_scanner_runner`.
+
+---
+
+### `[BUG-20261015-06]` Background Thread Error Handling in `WebSocketRuntime` Masked Failure State and Leaked Coroutine
+
+- **Status**: `Resolved`
+- **Severity**: `High`
+- **Reported Date**: 2026-10-15
+- **Resolved Date**: 2026-10-15
+- **Affected Component**: `src/websocket_runtime.py` (`start_background` and `stop_background`)
+- **Description**: When `WebSocketRuntime.start()` failed in `start_background`, calling `self.stop_background()` reset the state from `"FAILED"` back to `"STOPPED"`, and attempted to schedule `self.stop()` on a background event loop that had already exited, generating a `coroutine 'WebSocketRuntime.stop' was never awaited` RuntimeWarning.
+- **Root Cause**: Premature shutdown invocation during synchronous exception propagation from a terminated loop.
+- **Fix Summary**: Cleanly joined the background thread without calling `self.stop()` when startup fails, preserving the authoritative `"FAILED"` runtime state and eliminating unawaited coroutines.
+- **Regression Test**: `tests/test_websocket_runtime.py::test_runtime_background_start_failure_raises`.
+
 ---
 
 ## Operational Verification & Regression Checkpoints

@@ -21,8 +21,10 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Sequence
 
+from src.formatting import format_price
 from src.market_data import ValidationError, validate_symbol
 from src.paper_portfolio import PaperPortfolioManager
+from src.signals import SIGNAL_BUY, SIGNAL_HOLD, SIGNAL_SELL
 from src.trade_setup import TradeSetup
 
 logger = logging.getLogger(__name__)
@@ -51,6 +53,11 @@ class TelegramCommandContext:
     recent_setups: Sequence[TradeSetup] = field(default_factory=tuple)
     health_monitor: Any | None = None
     clock_fn: Any = None
+    discovery_service: Any | None = None
+    candlestick_client: Any | None = None
+    signal_engine: Any | None = None
+    multi_factor_engine: Any | None = None
+    forward_tracking_manager: Any | None = None
 
     def get_uptime_seconds(self) -> float:
         """Calculate runner uptime in seconds if running."""
@@ -81,6 +88,9 @@ class TelegramCommandHandler:
     COMMAND_STATUS = "/status"
     COMMAND_SIGNALS = "/signals"
     COMMAND_WATCHLIST = "/watchlist"
+    COMMAND_SIGNAL = "/signal"
+    COMMAND_TRACKING = "/tracking"
+    COMMAND_FORWARD_TRACKING = "/forward_tracking"
 
     SUPPORTED_COMMANDS: frozenset[str] = frozenset({
         COMMAND_START,
@@ -88,6 +98,9 @@ class TelegramCommandHandler:
         COMMAND_STATUS,
         COMMAND_SIGNALS,
         COMMAND_WATCHLIST,
+        COMMAND_SIGNAL,
+        COMMAND_TRACKING,
+        COMMAND_FORWARD_TRACKING,
     })
 
     def __init__(self, context: TelegramCommandContext | None = None) -> None:
@@ -148,6 +161,10 @@ class TelegramCommandHandler:
                 return self._handle_signals(args, ctx)
             elif cmd_clean == self.COMMAND_WATCHLIST:
                 return self._handle_watchlist(args, ctx)
+            elif cmd_clean == self.COMMAND_SIGNAL:
+                return self._handle_signal(args, ctx)
+            elif cmd_clean in (self.COMMAND_TRACKING, self.COMMAND_FORWARD_TRACKING):
+                return self._handle_tracking(args, ctx)
             else:
                 return f"Unknown command '{cmd_raw}'. Type /help to view available commands."
         except Exception as exc:
@@ -171,6 +188,8 @@ class TelegramCommandHandler:
             "  /help       - Detailed commands overview and usage instructions\n"
             "  /status     - Current operational telemetry and portfolio status\n"
             "  /signals    - Recent technical trade setups and recommendations\n"
+            "  /signal     - On-demand signal for any coin (e.g. /signal BTC or /signal ETH 15m)\n"
+            "  /tracking   - Forward-tracking audit and paper outcome calibration summary\n"
             "  /watchlist  - Monitored trading pairs and scanner configuration\n"
         )
 
@@ -183,6 +202,8 @@ class TelegramCommandHandler:
             "  /help       - Show this command reference guide\n"
             "  /status     - Operational health, scanner state, and paper portfolio metrics\n"
             "  /signals    - Recent technical trade setups (optional: /signals <SYMBOL>)\n"
+            "  /signal     - On-demand signal for any coin (e.g. /signal BTC or /signal PEPE 15m)\n"
+            "  /tracking   - Forward-tracking audit and paper outcome calibration summary\n"
             "  /watchlist  - Monitored pairs, timeframe, and polling settings\n\n"
             "Safety Notice:\n"
             "All recommendations and portfolio metrics operate in simulated paper-trading mode only. "
@@ -248,14 +269,46 @@ class TelegramCommandHandler:
                 f"  Scan Passes:    {getattr(snap, 'iterations_completed', 0)}",
                 f"  Delivery Tries: {getattr(snap, 'delivery_attempts', 0)}",
                 f"  Delivery Errors:{getattr(snap, 'consecutive_delivery_failures', 0)}",
+                "",
             ])
         else:
             lines.extend([
                 "Operational Telemetry:",
                 "  Status:         Telemetry unavailable",
+                "",
+            ])
+
+        # 4. Forward Tracking Telemetry
+        ft = getattr(ctx, "forward_tracking_manager", None)
+        if ft is not None:
+            sum_rec = ft.get_summary()
+            wr_str = f"{sum_rec.win_rate_pct:.1f}%" if sum_rec.win_rate_pct is not None else "N/A"
+            lines.extend([
+                "Forward Tracking:",
+                f"  Evaluated:      {sum_rec.total_records} (Approved: {sum_rec.approved_count}, Rejected: {sum_rec.rejected_count})",
+                f"  Active:         {sum_rec.active_count} (Pending: {sum_rec.pending_fill_count})",
+                f"  Completed:      {sum_rec.completed_trades} (Win Rate: {wr_str}, PnL: ${sum_rec.net_pnl:+.2f})",
+            ])
+        else:
+            lines.extend([
+                "Forward Tracking:",
+                "  Status:         Not attached (Use --forward-tracking-file)",
             ])
 
         return "\n".join(lines)
+
+    def _handle_tracking(self, args: list[str], ctx: TelegramCommandContext) -> str:
+        """Handle /tracking and /forward_tracking command."""
+        ft = getattr(ctx, "forward_tracking_manager", None)
+        if ft is None:
+            return (
+                "Forward Paper-Tracking is not configured in the active runner.\n\n"
+                "To enable persistent forward tracking, launch scanner with:\n"
+                "  --forward-tracking-file PATH\n\n"
+                "All baseline signals, multi-factor approval decisions, and progressive "
+                "outcomes will be tracked and auditable."
+            )
+        return ft.format_report(as_json=False)
 
     def _handle_signals(self, args: list[str], ctx: TelegramCommandContext) -> str:
         """Handle /signals command with optional symbol filtering."""
@@ -310,6 +363,290 @@ class TelegramCommandHandler:
             f"  Candle Limit:  {ctx.candle_limit}",
             f"  Poll Interval: {ctx.poll_interval_seconds:.1f}s",
             "  Execution:     Simulated Paper Trading",
+        ])
+
+        return "\n".join(lines)
+
+    def _handle_signal(self, args: list[str], ctx: TelegramCommandContext) -> str:
+        """Handle /signal command to calculate on-demand signal for any supported coin."""
+        if not args:
+            return (
+                f"{ctx.bot_name} — On-Demand Signal\n\n"
+                "Usage: /signal <COIN> [timeframe=5m|15m|1h|4h]\n\n"
+                "Examples:\n"
+                "  /signal BTC\n"
+                "  /signal PEPE\n"
+                "  /signal DOGE timeframe=15m\n"
+                "  /signal WIFUSDT 1h"
+            )
+
+        coin_token: str | None = None
+        target_tf: str | None = None
+
+        for token in args:
+            token_clean = token.strip()
+            token_lower = token_clean.lower()
+            if token_lower.startswith("timeframe="):
+                target_tf = token_clean.split("=", 1)[1].strip().lower()
+            elif token_lower.startswith("tf="):
+                target_tf = token_clean.split("=", 1)[1].strip().lower()
+            elif token_lower in ("1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d"):
+                target_tf = token_lower
+            else:
+                if coin_token is None:
+                    coin_token = token_clean
+
+        if not coin_token:
+            return "Please specify a cryptocurrency coin symbol. Example: /signal BTC"
+
+        if target_tf is None:
+            target_tf = ctx.timeframe if ctx.timeframe else "5m"
+
+        allowed_tfs = ("5m", "15m", "1h", "4h")
+        if target_tf not in allowed_tfs:
+            return f"Timeframe '{target_tf}' is not supported for on-demand signals. Supported timeframes: {', '.join(allowed_tfs)}."
+
+        # Symbol resolution
+        resolved_symbol: str | None = None
+        if ctx.discovery_service is not None and hasattr(ctx.discovery_service, "resolve_symbol"):
+            matched_sym, candidate_matches = ctx.discovery_service.resolve_symbol(coin_token)
+            if matched_sym is not None:
+                resolved_symbol = matched_sym
+            elif len(candidate_matches) > 1:
+                return (
+                    f"Multiple trading pairs matched '{coin_token}': {', '.join(candidate_matches)}. "
+                    f"Please specify the exact pair, e.g. /signal {candidate_matches[0]}"
+                )
+            elif len(candidate_matches) == 1:
+                resolved_symbol = candidate_matches[0]
+            else:
+                return f"Coin '{coin_token}' was not found in exchange market metadata. Please check the symbol and try again."
+
+            if hasattr(ctx.discovery_service, "get_market_metadata"):
+                meta = ctx.discovery_service.get_market_metadata(resolved_symbol)
+                if meta is not None and not meta.is_trading:
+                    return f"Market {resolved_symbol} is currently inactive or non-trading on the exchange (status: {meta.status}). A reliable signal cannot currently be calculated."
+        else:
+            clean_c = coin_token.strip().upper()
+            if not clean_c.endswith("USDT") and len(clean_c) <= 6:
+                clean_c += "USDT"
+            try:
+                resolved_symbol = validate_symbol(clean_c)
+            except ValidationError:
+                return f"Invalid coin symbol '{coin_token}'."
+
+        candlestick_client = ctx.candlestick_client
+        if candlestick_client is None:
+            from src.candlestick import CandlestickClient
+            candlestick_client = CandlestickClient()
+
+        signal_engine = ctx.signal_engine
+        if signal_engine is None:
+            from src.signals import SignalEngine
+            signal_engine = SignalEngine(timeframe_aware_freshness=True)
+
+        raw_min = getattr(signal_engine, "min_required_history", 30)
+        min_history = raw_min if isinstance(raw_min, int) and not isinstance(raw_min, bool) else 30
+        fetch_limit = max(ctx.candle_limit, min_history + 10)
+
+        from src.candlestick import Candle
+        from src.market_data import MarketDataError, StaleDataError
+        try:
+            raw_candles = candlestick_client.get_candles(
+                symbol=resolved_symbol,
+                timeframe=target_tf,
+                limit=fetch_limit,
+                closed_only=True,
+            )
+        except MarketDataError as exc:
+            logger.warning("Market data error fetching on-demand candles for %s: %s", resolved_symbol, exc)
+            return f"Market data error fetching candles for {resolved_symbol} ({target_tf}): {exc}. A reliable signal cannot currently be calculated."
+        except Exception as exc:
+            logger.warning("Unexpected error fetching on-demand candles for %s: %s", resolved_symbol, exc)
+            return f"Market data unavailable for {resolved_symbol} ({target_tf}). A reliable signal cannot currently be calculated."
+
+        closed_candles = [c for c in raw_candles if isinstance(c, Candle) and c.is_closed]
+        if len(closed_candles) < min_history:
+            return (
+                f"Insufficient historical data for {resolved_symbol} ({target_tf}): "
+                f"insufficient closed candles (received {len(closed_candles)}, minimum required is {min_history}). "
+                "A reliable signal cannot currently be calculated."
+            )
+
+        try:
+            trading_signal = signal_engine.generate_signal(closed_candles)
+        except (StaleDataError, ValidationError) as exc:
+            logger.warning("Signal validation error for %s: %s", resolved_symbol, exc)
+            return f"Data freshness or validation error for {resolved_symbol} ({target_tf}): {exc}. A reliable signal cannot currently be calculated."
+        except Exception as exc:
+            logger.warning("Signal calculation error for %s: %s", resolved_symbol, exc)
+            return f"Unable to calculate reliable signal for {resolved_symbol} ({target_tf}): {exc}."
+
+        latest_candle = closed_candles[-1]
+        utc_dt = datetime.fromtimestamp(latest_candle.close_time / 1000.0, tz=timezone.utc)
+        utc_str = utc_dt.strftime("%Y-%m-%d %H:%M:%S UTC")
+        latest_close = float(trading_signal.indicators.get("latest_close", latest_candle.close_price))
+        trend_regime = str(trading_signal.indicators.get("trend_regime", "NEUTRAL"))
+
+        price_str = f"${latest_close:,.2f}" if latest_close >= 1.0 else f"${latest_close:,.6f}"
+
+        # Multi-Factor Confluence Analysis
+        mf_engine = ctx.multi_factor_engine
+        if mf_engine is None:
+            from src.multi_factor import MultiFactorEngine
+            mf_engine = MultiFactorEngine(candlestick_client=candlestick_client)
+
+        meta = None
+        if ctx.discovery_service is not None and hasattr(ctx.discovery_service, "get_market_metadata"):
+            meta = ctx.discovery_service.get_market_metadata(resolved_symbol)
+
+        try:
+            mf_result = mf_engine.evaluate(
+                symbol=resolved_symbol,
+                baseline_signal=trading_signal,
+                timeframe=target_tf,
+                closed_candles=closed_candles,
+                market_metadata=meta,
+                reference_time_ms=latest_candle.close_time,
+            )
+        except Exception as mf_exc:
+            logger.warning("Error evaluating multi-factor engine for %s: %s", resolved_symbol, mf_exc)
+            mf_result = None
+
+        final_decision = (
+            mf_result.final_decision
+            if mf_result is not None
+            else (trading_signal.signal if trading_signal.signal in (SIGNAL_BUY, SIGNAL_SELL) else "NO_TRADE")
+        )
+        is_approved = mf_result.is_approved if mf_result is not None else (trading_signal.signal in (SIGNAL_BUY, SIGNAL_SELL))
+
+        lines = [
+            f"{ctx.bot_name} — On-Demand Signal",
+            "",
+            f"  Symbol:             {resolved_symbol}",
+            f"  Timeframe:          {target_tf}",
+            f"  Signal:             [{trading_signal.signal}]",
+            f"  Final Decision:     [{final_decision}]",
+        ]
+        if mf_result is not None:
+            lines.append(f"  Evidence Score:     {mf_result.evidence_score:.1f}/100 (Evidence metric, not probability)")
+
+        lines.extend([
+            f"  Latest Close:       {price_str}",
+            f"  Trend Regime:       {trend_regime}",
+            f"  Candle Close (UTC): {utc_str}",
+            "",
+            "Reason / Rationale:",
+            f"  {trading_signal.rationale}",
+        ])
+
+        if trading_signal.indicators:
+            lines.extend(["", "Key Indicators:"])
+            for k in ("rsi", "sma_fast", "sma_slow", "macd", "macd_signal", "macd_hist", "atr"):
+                if k in trading_signal.indicators:
+                    v = trading_signal.indicators[k]
+                    val_str = f"{v:,.4f}" if isinstance(v, float) and abs(v) < 10.0 else (f"{v:,.2f}" if isinstance(v, (int, float)) else str(v))
+                    lines.append(f"  • {k.upper()}: {val_str}")
+
+        # Multi-Factor Evidence Details
+        if mf_result is not None:
+            lines.extend([
+                "",
+                "Multi-Factor Confluence:",
+                f"  • Technical (MTF):  {mf_result.technical_evidence.status} ({mf_result.technical_evidence.summary})",
+                f"  • Volume Dynamics:  {mf_result.volume_evidence.status} (RVOL: {mf_result.volume_evidence.relative_volume:.2f}x; {mf_result.volume_evidence.summary})",
+                f"  • Market Context:   {mf_result.market_context_evidence.status} (BTC: {mf_result.market_context_evidence.btc_regime}; {mf_result.market_context_evidence.summary})",
+            ])
+            news_line = f"  • News Sentiment:   {mf_result.news_evidence.overall_sentiment}"
+            if mf_result.news_evidence.article_count > 0 and mf_result.news_evidence.articles:
+                top_art = mf_result.news_evidence.articles[0]
+                age_min = max(0, int((latest_candle.close_time - top_art.published_time_ms) / 60_000))
+                news_line += f" ({top_art.source}, {age_min}m ago: \"{top_art.headline[:40]}...\")"
+            else:
+                news_line += f" ({mf_result.news_evidence.summary})"
+            lines.append(news_line)
+
+            if mf_result.conflicting_factors:
+                lines.append(f"  • Conflicts:        {', '.join(mf_result.conflicting_factors)}")
+
+            if mf_result.rejection_reasons:
+                lines.extend(["", "Decision Rationale (NO TRADE):"])
+                for rej in mf_result.rejection_reasons:
+                    lines.append(f"  • {rej}")
+            elif mf_result.approval_reason:
+                lines.extend(["", "Decision Rationale (APPROVED):", f"  • {mf_result.approval_reason}"])
+
+        # Trade Plan Calculation & Display
+        if is_approved and trading_signal.signal in (SIGNAL_BUY, SIGNAL_SELL):
+            raw_atr = trading_signal.indicators.get("atr")
+            if (
+                raw_atr is None
+                or isinstance(raw_atr, bool)
+                or not isinstance(raw_atr, (int, float))
+                or not math.isfinite(raw_atr)
+                or raw_atr <= 0.0
+            ):
+                lines.extend([
+                    "",
+                    "Trade Setup Plan:",
+                    "  Status:             ATR unavailable (cannot calculate safe risk-defined trade levels)",
+                ])
+            else:
+                tick_size = getattr(meta, "tick_size", None)
+                precision = getattr(meta, "price_precision", None)
+
+                from src.trade_plan import TradePlanCalculator
+                calc = TradePlanCalculator()
+                try:
+                    plan = calc.calculate_trade_plan(
+                        signal=trading_signal.signal,
+                        entry_reference=latest_close,
+                        atr=float(raw_atr),
+                        symbol=resolved_symbol,
+                        timeframe=target_tf,
+                        candle_close_time=latest_candle.close_time,
+                        tick_size=tick_size,
+                        precision=precision,
+                    )
+                    entry_fmt = format_price(plan.entry_reference, prefix="$")
+                    sl_fmt = format_price(plan.stop_loss, prefix="$")
+                    risk_fmt = format_price(plan.risk_distance, prefix="$")
+                    tp1_fmt = format_price(plan.take_profit_1, prefix="$")
+                    tp2_fmt = format_price(plan.take_profit_2, prefix="$")
+                    tp3_fmt = format_price(plan.take_profit_3, prefix="$")
+
+                    lines.extend([
+                        "",
+                        "Trade Setup Plan:",
+                        f"  Reference Entry:    {entry_fmt}",
+                        f"  Stop Loss:          {sl_fmt}",
+                        f"  Risk Distance:      {risk_fmt}",
+                        f"  Take Profit 1 (1R): {tp1_fmt} (1:{plan.reward_risk_ratio_1:.2f} R:R)",
+                        f"  Take Profit 2 (2R): {tp2_fmt} (1:{plan.reward_risk_ratio_2:.2f} R:R)",
+                        f"  Take Profit 3 (3R): {tp3_fmt} (1:{plan.reward_risk_ratio_3:.2f} R:R)",
+                    ])
+                except ValidationError as exc:
+                    lines.extend([
+                        "",
+                        "Trade Setup Plan:",
+                        f"  Status:             Invalid price precision or ordering ({exc})",
+                    ])
+        elif trading_signal.signal in (SIGNAL_BUY, SIGNAL_SELL) and not is_approved:
+            lines.extend([
+                "",
+                "Trade Setup Plan:",
+                f"  Status:             NO TRADE ({final_decision}). Multi-factor filters rejected candidate setup. Trade levels are not applicable.",
+            ])
+        elif trading_signal.signal == SIGNAL_HOLD:
+            lines.extend([
+                "",
+                "Trade Setup Plan:",
+                "  Status:             No trade setup (Signal is HOLD). Trade levels are not applicable.",
+            ])
+
+        lines.extend([
+            "",
+            "Note: Prices are reference estimates only. No real orders are placed.",
         ])
 
         return "\n".join(lines)
@@ -443,6 +780,11 @@ class TelegramCommandListener:
         return self._malformed_count
 
     @property
+    def consecutive_errors_count(self) -> int:
+        """Return the current count of consecutive polling errors."""
+        return self._consecutive_errors
+
+    @property
     def stop_event(self) -> threading.Event:
         """Return the threading stop event."""
         return self._stop_event
@@ -540,7 +882,13 @@ class TelegramCommandListener:
                 # Webhook conflict or verification failure: abort cycle before getUpdates
                 return 0
 
-        from src.telegram_notifier import _sanitize_text
+        from src.telegram_notifier import (
+            TelegramConnectionResetError,
+            TelegramRateLimitError,
+            TelegramServerError,
+            TelegramTimeoutError,
+            _sanitize_text,
+        )
 
         try:
             updates = self._client.get_updates(
@@ -548,6 +896,68 @@ class TelegramCommandListener:
                 timeout_seconds=self._poll_timeout_seconds,
             )
             self._consecutive_errors = 0
+        except TelegramTimeoutError as exc:
+            # Bounded read/polling timeout: expected during normal long-polling when no updates arrive
+            token = getattr(getattr(self._client, "config", None), "bot_token", None)
+            sanitized = _sanitize_text(str(exc), token)
+            logger.debug(
+                "Telegram long-polling request timed out with no updates (%s).",
+                sanitized,
+            )
+            return 0
+        except TelegramConnectionResetError as exc:
+            self._consecutive_errors += 1
+            backoff = min(10.0, 0.5 * (2 ** min(self._consecutive_errors, 5)))
+            token = getattr(getattr(self._client, "config", None), "bot_token", None)
+            sanitized = _sanitize_text(str(exc), token)
+            logger.warning(
+                "Telegram connection dropped or reset (%s); reconnecting after %.1fs.",
+                sanitized,
+                backoff,
+            )
+            if not self._stop_event.is_set():
+                if self._sleep_fn is time.sleep:
+                    self._stop_event.wait(backoff)
+                else:
+                    self._sleep_fn(backoff)
+            return 0
+        except TelegramServerError as exc:
+            self._consecutive_errors += 1
+            backoff = min(15.0, 1.0 * (2 ** min(self._consecutive_errors, 4)))
+            token = getattr(getattr(self._client, "config", None), "bot_token", None)
+            sanitized = _sanitize_text(str(exc), token)
+            logger.warning(
+                "Telegram server error (%s); backing off for %.1fs.",
+                sanitized,
+                backoff,
+            )
+            if not self._stop_event.is_set():
+                if self._sleep_fn is time.sleep:
+                    self._stop_event.wait(backoff)
+                else:
+                    self._sleep_fn(backoff)
+            return 0
+        except TelegramRateLimitError as exc:
+            self._consecutive_errors += 1
+            retry_after = getattr(exc, "retry_after", None)
+            backoff = (
+                float(retry_after)
+                if retry_after is not None and retry_after > 0
+                else min(30.0, 2.0 * (2 ** min(self._consecutive_errors, 4)))
+            )
+            token = getattr(getattr(self._client, "config", None), "bot_token", None)
+            sanitized = _sanitize_text(str(exc), token)
+            logger.warning(
+                "Telegram rate limit exceeded (%s); backing off for %.1fs.",
+                sanitized,
+                backoff,
+            )
+            if not self._stop_event.is_set():
+                if self._sleep_fn is time.sleep:
+                    self._stop_event.wait(backoff)
+                else:
+                    self._sleep_fn(backoff)
+            return 0
         except Exception as exc:
             self._consecutive_errors += 1
             backoff = min(10.0, 0.5 * (2 ** min(self._consecutive_errors, 5)))
@@ -558,7 +968,11 @@ class TelegramCommandListener:
                 sanitized,
                 backoff,
             )
-            self._sleep_fn(backoff)
+            if not self._stop_event.is_set():
+                if self._sleep_fn is time.sleep:
+                    self._stop_event.wait(backoff)
+                else:
+                    self._sleep_fn(backoff)
             return 0
 
         if not updates:

@@ -52,6 +52,7 @@ from src.freshness import (
     assert_candle_freshness,
     check_candle_freshness,
     check_candles_freshness,
+    resolve_timeframe_max_age,
     timeframe_to_milliseconds,
 )
 from src.market_data import (
@@ -180,8 +181,15 @@ from src.monte_carlo import (
 from src.scanner import (
     AlertDeduplicator,
     MarketScanner,
+    ScanMetrics,
     ScannerAlert,
     ScannerConfig,
+)
+from src.market_discovery import (
+    MarketDiscoveryConfig,
+    MarketDiscoveryResult,
+    MarketDiscoveryService,
+    MarketMetadata,
 )
 _SCANNER_RUNNER_EXPORTS: frozenset[str] = frozenset({
     "ScannerRunner",
@@ -244,9 +252,53 @@ from src.telegram_notifier import (
     load_telegram_config,
     load_telegram_retry_config,
 )
+from src.formatting import (
+    format_atr,
+    format_indicator_value,
+    format_macd,
+    format_percentage,
+    format_price,
+    format_rsi,
+)
+from src.trade_plan import (
+    TradePlan,
+    TradePlanCalculator,
+    TradePlanConfig,
+    round_price,
+)
 from src.trade_setup import (
     TradeSetup,
+    calculate_trade_setup_from_alert,
     create_trade_setup_from_alert,
+)
+from src.multi_timeframe import (
+    MultiTimeframeAnalyzer,
+    TechnicalEvidence,
+    TimeframeAnalysis,
+)
+from src.volume_analysis import (
+    VolumeAnalyzer,
+    VolumeEvidence,
+)
+from src.market_context import (
+    MarketContextAnalyzer,
+    MarketContextEvidence,
+)
+from src.news_sentiment import (
+    MockNewsProvider,
+    NewsArticle,
+    NewsEvidence,
+    NewsProvider,
+    NewsSentimentAnalyzer,
+    PublicCryptoNewsProvider,
+)
+from src.multi_factor import (
+    DECISION_BUY,
+    DECISION_NO_TRADE,
+    DECISION_SELL,
+    MultiFactorAnalysisResult,
+    MultiFactorEngine,
+    MultiFactorPolicy,
 )
 from src.telegram_commands import (
     TelegramCommandContext,
@@ -273,6 +325,24 @@ from src.paper_reporting import (
     format_paper_portfolio_markdown_report,
     generate_paper_portfolio_report,
     save_paper_portfolio_report,
+)
+from src.signal_validation import (
+    SignalOutcome,
+    SignalValidationConfig,
+    SignalValidationEngine,
+    StrategyEvaluationMetrics,
+    ScoreBandCalibrationSummary,
+    ValidationComparisonReport,
+    calculate_metrics_from_outcomes,
+)
+from src.forward_tracking import (
+    BACKEND_JSON,
+    BACKEND_SQLITE,
+    SUPPORTED_BACKENDS,
+    ForwardTrackedRecord,
+    ForwardTrackingManager,
+    ForwardTrackingSummary,
+    create_forward_tracking_manager,
 )
 
 __all__ = [
@@ -312,6 +382,7 @@ __all__ = [
     "check_candle_freshness",
     "check_candles_freshness",
     "assert_candle_freshness",
+    "resolve_timeframe_max_age",
     "timeframe_to_milliseconds",
     "MarketDataError",
     "NetworkError",
@@ -403,8 +474,13 @@ __all__ = [
     "format_monte_carlo_report_json",
     "ScannerConfig",
     "ScannerAlert",
+    "ScanMetrics",
     "AlertDeduplicator",
     "MarketScanner",
+    "MarketDiscoveryConfig",
+    "MarketDiscoveryResult",
+    "MarketDiscoveryService",
+    "MarketMetadata",
     "ScannerRunner",
     "SignalShutdownContext",
     "format_alert",
@@ -456,8 +532,52 @@ __all__ = [
     "save_paper_portfolio_report",
     "TradeSetup",
     "create_trade_setup_from_alert",
+    "calculate_trade_setup_from_alert",
+    "TradePlan",
+    "TradePlanConfig",
+    "TradePlanCalculator",
+    "round_price",
+    "MultiTimeframeAnalyzer",
+    "TechnicalEvidence",
+    "TimeframeAnalysis",
+    "VolumeAnalyzer",
+    "VolumeEvidence",
+    "MarketContextAnalyzer",
+    "MarketContextEvidence",
+    "NewsArticle",
+    "NewsEvidence",
+    "NewsProvider",
+    "MockNewsProvider",
+    "PublicCryptoNewsProvider",
+    "NewsSentimentAnalyzer",
+    "MultiFactorPolicy",
+    "MultiFactorAnalysisResult",
+    "MultiFactorEngine",
+    "DECISION_BUY",
+    "DECISION_SELL",
+    "DECISION_NO_TRADE",
     "format_trade_setup_alert",
     "TelegramCommandContext",
     "TelegramCommandHandler",
     "TelegramCommandListener",
+    "SignalOutcome",
+    "SignalValidationConfig",
+    "SignalValidationEngine",
+    "StrategyEvaluationMetrics",
+    "ScoreBandCalibrationSummary",
+    "ValidationComparisonReport",
+    "calculate_metrics_from_outcomes",
+    "ForwardTrackedRecord",
+    "ForwardTrackingManager",
+    "ForwardTrackingSummary",
+    "create_forward_tracking_manager",
+    "BACKEND_JSON",
+    "BACKEND_SQLITE",
+    "SUPPORTED_BACKENDS",
+    "format_price",
+    "format_atr",
+    "format_macd",
+    "format_rsi",
+    "format_percentage",
+    "format_indicator_value",
 ]

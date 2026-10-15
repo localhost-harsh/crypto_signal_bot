@@ -20,6 +20,7 @@ from typing import Any, Callable, Mapping, TypeVar
 
 import requests
 
+from src.formatting import format_price
 from src.market_data import ValidationError
 from src.scanner import ScannerAlert
 
@@ -65,6 +66,14 @@ class TelegramDeliveryError(TelegramError):
 
 class TelegramNetworkError(TelegramDeliveryError):
     """Raised when network connectivity fails or requests time out."""
+
+
+class TelegramTimeoutError(TelegramNetworkError):
+    """Raised when Telegram request times out (connect or read)."""
+
+
+class TelegramConnectionResetError(TelegramNetworkError):
+    """Raised when Telegram connection is reset, dropped, or fails to connect."""
 
 
 class TelegramAuthError(TelegramDeliveryError):
@@ -987,22 +996,69 @@ def format_trade_setup_alert(
 
     # Format Entry
     if target_setup.entry_zone is not None:
-        entry_str = f"{target_setup.entry_zone[0]:,.2f} – {target_setup.entry_zone[1]:,.2f}"
+        entry_str = f"{format_price(target_setup.entry_zone[0])} – {format_price(target_setup.entry_zone[1])}"
     elif target_setup.entry_price is not None:
-        entry_str = f"{target_setup.entry_price:,.2f}"
+        entry_str = format_price(target_setup.entry_price)
     else:
         entry_str = "Unavailable"
 
     # Format Stop Loss
     if target_setup.stop_loss is not None:
-        sl_str = f"{target_setup.stop_loss:,.2f}"
+        sl_str = format_price(target_setup.stop_loss)
     else:
         sl_str = "Unavailable (strategy uses dynamic indicator exits)"
 
-    # Format Take Profits
-    tp1_str = f"{target_setup.take_profit_1:,.2f}" if target_setup.take_profit_1 is not None else "Unavailable"
-    tp2_str = f"{target_setup.take_profit_2:,.2f}" if target_setup.take_profit_2 is not None else "Unavailable"
-    tp3_str = f"{target_setup.take_profit_3:,.2f}" if target_setup.take_profit_3 is not None else "Unavailable"
+    # Format Risk Distance
+    if target_setup.risk_distance is not None:
+        risk_dist_str = format_price(target_setup.risk_distance)
+    else:
+        risk_dist_str = "Unavailable"
+
+    # Format Take Profits with per-target R:R if calculable
+    if target_setup.take_profit_1 is not None:
+        rr1_val = (
+            target_setup.indicators.get("rr_tp1")
+            if "rr_tp1" in target_setup.indicators
+            else (
+                round(abs(target_setup.take_profit_1 - target_setup.entry_price) / target_setup.risk_distance, 2)
+                if (target_setup.entry_price is not None and target_setup.risk_distance and target_setup.risk_distance > 0)
+                else None
+            )
+        )
+        rr1_suffix = f" (1:{rr1_val:.2f} R:R)" if rr1_val is not None else ""
+        tp1_str = f"{format_price(target_setup.take_profit_1)}{rr1_suffix}"
+    else:
+        tp1_str = "Unavailable"
+
+    if target_setup.take_profit_2 is not None:
+        rr2_val = (
+            target_setup.indicators.get("rr_tp2")
+            if "rr_tp2" in target_setup.indicators
+            else (
+                round(abs(target_setup.take_profit_2 - target_setup.entry_price) / target_setup.risk_distance, 2)
+                if (target_setup.entry_price is not None and target_setup.risk_distance and target_setup.risk_distance > 0)
+                else None
+            )
+        )
+        rr2_suffix = f" (1:{rr2_val:.2f} R:R)" if rr2_val is not None else ""
+        tp2_str = f"{format_price(target_setup.take_profit_2)}{rr2_suffix}"
+    else:
+        tp2_str = "Unavailable"
+
+    if target_setup.take_profit_3 is not None:
+        rr3_val = (
+            target_setup.indicators.get("rr_tp3")
+            if "rr_tp3" in target_setup.indicators
+            else (
+                round(abs(target_setup.take_profit_3 - target_setup.entry_price) / target_setup.risk_distance, 2)
+                if (target_setup.entry_price is not None and target_setup.risk_distance and target_setup.risk_distance > 0)
+                else None
+            )
+        )
+        rr3_suffix = f" (1:{rr3_val:.2f} R:R)" if rr3_val is not None else ""
+        tp3_str = f"{format_price(target_setup.take_profit_3)}{rr3_suffix}"
+    else:
+        tp3_str = "Unavailable"
 
     # Format Risk / Reward
     rr_str = f"1:{target_setup.risk_reward_ratio:.2f}" if target_setup.risk_reward_ratio is not None else "Unavailable"
@@ -1026,6 +1082,7 @@ def format_trade_setup_alert(
         f"Take Profit 2:      {tp2_str}",
         f"Take Profit 3:      {tp3_str}",
         f"Risk/Reward:        {rr_str}",
+        f"Risk Distance:      {risk_dist_str}",
         f"Confidence:         {conf_str}",
         f"Invalidation:       {inval_str}",
         f"Candle Close (UTC): {utc_str}",
@@ -1033,17 +1090,43 @@ def format_trade_setup_alert(
         f"Rationale:          {target_setup.rationale}",
     ]
 
-    if target_setup.indicators:
+    mf_info = target_setup.indicators.get("multi_factor") if target_setup.indicators else None
+    if isinstance(mf_info, dict):
         lines.append("")
-        lines.append("Indicators:")
-        for k, v in sorted(target_setup.indicators.items()):
-            if isinstance(v, float):
-                val_str = f"{v:,.4f}" if abs(v) < 10.0 else f"{v:,.2f}"
-            elif v is None:
-                val_str = "None"
-            else:
-                val_str = str(v)
-            lines.append(f"  - {k}: {val_str}")
+        lines.append("Multi-Factor Confluence:")
+        if "final_decision" in mf_info:
+            lines.append(f"  • Final Decision:   [{mf_info['final_decision']}]")
+        if "evidence_score" in mf_info:
+            lines.append(f"  • Evidence Score:   {mf_info['evidence_score']:.1f}/100")
+        if "mtf" in mf_info:
+            lines.append(f"  • Technical (MTF):  {mf_info['mtf']}")
+        if "volume" in mf_info:
+            lines.append(f"  • Volume Dynamics:  {mf_info['volume']}")
+        if "market_context" in mf_info:
+            lines.append(f"  • Market Context:   {mf_info['market_context']}")
+        if "news" in mf_info:
+            lines.append(f"  • News Sentiment:   {mf_info['news']}")
+        if mf_info.get("conflicts"):
+            lines.append(f"  • Conflicts:        {', '.join(mf_info['conflicts'])}")
+        if mf_info.get("approval_reason"):
+            lines.append(f"  • Approval Reason:  {mf_info['approval_reason']}")
+
+    if target_setup.indicators:
+        regular_indicators = {k: v for k, v in target_setup.indicators.items() if k != "multi_factor"}
+        if regular_indicators:
+            lines.append("")
+            lines.append("Indicators:")
+            for k, v in sorted(regular_indicators.items()):
+                if isinstance(v, float):
+                    val_str = f"{v:,.4f}" if abs(v) < 10.0 else f"{v:,.2f}"
+                elif v is None:
+                    val_str = "None"
+                else:
+                    val_str = str(v)
+                lines.append(f"  - {k}: {val_str}")
+
+    lines.append("")
+    lines.append("Note: Prices are reference estimates only. No real orders are placed.")
 
     message = "\n".join(lines)
 
@@ -1662,25 +1745,36 @@ class TelegramClient:
         if allowed_updates is not None:
             payload["allowed_updates"] = list(allowed_updates)
 
-        # Allow sufficient time for the long-poll HTTP request plus socket overhead
-        req_timeout = max(self._config.timeout_seconds, float(timeout_seconds) + 5.0)
+        # Allow bounded connection timeout and explicit read timeout for long-polling
+        connect_timeout = min(5.0, self._config.timeout_seconds)
+        read_timeout = max(self._config.timeout_seconds, float(timeout_seconds) + 5.0)
 
         try:
             response = self._session.post(
                 url,
                 json=payload,
-                timeout=req_timeout,
+                timeout=(connect_timeout, read_timeout),
                 allow_redirects=False,
             )
-        except requests.exceptions.Timeout as exc:
+        except requests.exceptions.ReadTimeout as exc:
             sanitized = _sanitize_text(str(exc), self._config.bot_token)
-            raise TelegramNetworkError(
-                f"Request timed out while polling Telegram updates: {sanitized}"
+            raise TelegramTimeoutError(
+                f"Read timed out while polling Telegram updates: {sanitized}"
+            ) from None
+        except requests.exceptions.ConnectTimeout as exc:
+            sanitized = _sanitize_text(str(exc), self._config.bot_token)
+            raise TelegramTimeoutError(
+                f"Connection timed out while polling Telegram updates: {sanitized}"
             ) from None
         except requests.exceptions.ConnectionError as exc:
             sanitized = _sanitize_text(str(exc), self._config.bot_token)
-            raise TelegramNetworkError(
-                f"Connection error while polling Telegram updates: {sanitized}"
+            raise TelegramConnectionResetError(
+                f"Connection reset or dropped while polling Telegram updates: {sanitized}"
+            ) from None
+        except requests.exceptions.Timeout as exc:
+            sanitized = _sanitize_text(str(exc), self._config.bot_token)
+            raise TelegramTimeoutError(
+                f"Request timed out while polling Telegram updates: {sanitized}"
             ) from None
         except requests.exceptions.RequestException as exc:
             sanitized = _sanitize_text(str(exc), self._config.bot_token)

@@ -40,6 +40,13 @@ VALID_LOG_FORMATS: tuple[str, ...] = (
     "json",
 )
 
+# Supported market data operational modes
+VALID_MARKET_DATA_MODES: tuple[str, ...] = (
+    "REST_ONLY",
+    "WS_SHADOW",
+    "WS_PRIMARY_WITH_REST_FALLBACK",
+)
+
 
 def check_forbidden_credentials(env: Mapping[str, str] | None = None) -> None:
     """Check environment variables for forbidden private exchange credentials.
@@ -137,6 +144,90 @@ class AppConfig:
     scanner_state_file_path: str | None = field(
         default_factory=lambda: os.getenv("SCANNER_STATE_FILE_PATH", "").strip() or None
     )
+    market_discovery_enabled: bool = field(
+        default_factory=lambda: os.getenv("MARKET_DISCOVERY_ENABLED", "true")
+        .strip()
+        .lower()
+        in ("1", "true", "yes", "on")
+    )
+    discovery_selection_mode: str = field(
+        default_factory=lambda: os.getenv("DISCOVERY_SELECTION_MODE", "random").strip().lower()
+    )
+    discovery_selection_count: int = field(
+        default_factory=lambda: int(os.getenv("DISCOVERY_SELECTION_COUNT", "1"))
+    )
+    discovery_quote_asset: str = field(
+        default_factory=lambda: os.getenv("DISCOVERY_QUOTE_ASSET", "USDT").strip().upper()
+    )
+    discovery_min_24h_volume: float = field(
+        default_factory=lambda: float(os.getenv("DISCOVERY_MIN_24H_VOLUME", "100000.0"))
+    )
+    discovery_refresh_interval_seconds: float = field(
+        default_factory=lambda: float(os.getenv("DISCOVERY_REFRESH_INTERVAL_SECONDS", "3600.0"))
+    )
+    discovery_batch_size: int = field(
+        default_factory=lambda: int(os.getenv("DISCOVERY_BATCH_SIZE", "50"))
+    )
+    discovery_exclude_leveraged: bool = field(
+        default_factory=lambda: os.getenv("DISCOVERY_EXCLUDE_LEVERAGED", "true")
+        .strip()
+        .lower()
+        in ("1", "true", "yes", "on")
+    )
+    discovery_exclude_stablecoins: bool = field(
+        default_factory=lambda: os.getenv("DISCOVERY_EXCLUDE_STABLECOINS", "true")
+        .strip()
+        .lower()
+        in ("1", "true", "yes", "on")
+    )
+    scan_interval_seconds: float = field(
+        default_factory=lambda: float(os.getenv("SCAN_INTERVAL_SECONDS", "300.0"))
+    )
+    alert_throttle_limit: int = field(
+        default_factory=lambda: int(os.getenv("ALERT_THROTTLE_LIMIT", "15"))
+    )
+    trade_plan_stop_loss_multiplier: float = field(
+        default_factory=lambda: float(os.getenv("TRADE_PLAN_STOP_LOSS_MULTIPLIER", "1.5"))
+    )
+    trade_plan_tp1_multiplier: float = field(
+        default_factory=lambda: float(os.getenv("TRADE_PLAN_TP1_MULTIPLIER", "1.0"))
+    )
+    trade_plan_tp2_multiplier: float = field(
+        default_factory=lambda: float(os.getenv("TRADE_PLAN_TP2_MULTIPLIER", "2.0"))
+    )
+    trade_plan_tp3_multiplier: float = field(
+        default_factory=lambda: float(os.getenv("TRADE_PLAN_TP3_MULTIPLIER", "3.0"))
+    )
+    market_data_mode: str = field(
+        default_factory=lambda: os.getenv("MARKET_DATA_MODE", "WS_PRIMARY_WITH_REST_FALLBACK").strip().upper()
+    )
+    websocket_enabled: bool = field(
+        default_factory=lambda: os.getenv("WEBSOCKET_ENABLED", "true")
+        .strip()
+        .lower()
+        in ("1", "true", "yes", "on")
+    )
+    ws_max_buffer_capacity: int = field(
+        default_factory=lambda: int(os.getenv("WS_MAX_BUFFER_CAPACITY", "500"))
+    )
+    ws_queue_maxsize: int = field(
+        default_factory=lambda: int(os.getenv("WS_QUEUE_MAXSIZE", "1000"))
+    )
+    ws_max_reconnect_attempts: int = field(
+        default_factory=lambda: int(os.getenv("WS_MAX_RECONNECT_ATTEMPTS", "10"))
+    )
+    ws_heartbeat_interval_seconds: float = field(
+        default_factory=lambda: float(os.getenv("WS_HEARTBEAT_INTERVAL_SECONDS", "30.0"))
+    )
+    ws_idle_timeout_seconds: float = field(
+        default_factory=lambda: float(os.getenv("WS_IDLE_TIMEOUT_SECONDS", "60.0"))
+    )
+    ws_rest_recovery_timeout_seconds: float = field(
+        default_factory=lambda: float(os.getenv("WS_REST_RECOVERY_TIMEOUT_SECONDS", "10.0"))
+    )
+    ws_rest_recovery_max_candles: int = field(
+        default_factory=lambda: int(os.getenv("WS_REST_RECOVERY_MAX_CANDLES", "1000"))
+    )
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> AppConfig:
@@ -183,6 +274,44 @@ class AppConfig:
             scanner_state_file_path=(
                 source_env.get("SCANNER_STATE_FILE_PATH", "").strip() or None
             ),
+            market_discovery_enabled=source_env.get("MARKET_DISCOVERY_ENABLED", "true")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on"),
+            discovery_selection_mode=source_env.get("DISCOVERY_SELECTION_MODE", "random").strip().lower(),
+            discovery_selection_count=int(source_env.get("DISCOVERY_SELECTION_COUNT", "1")),
+            discovery_quote_asset=source_env.get("DISCOVERY_QUOTE_ASSET", "USDT").strip().upper(),
+            discovery_min_24h_volume=float(source_env.get("DISCOVERY_MIN_24H_VOLUME", "100000.0")),
+            discovery_refresh_interval_seconds=float(
+                source_env.get("DISCOVERY_REFRESH_INTERVAL_SECONDS", "3600.0")
+            ),
+            discovery_batch_size=int(source_env.get("DISCOVERY_BATCH_SIZE", "50")),
+            discovery_exclude_leveraged=source_env.get("DISCOVERY_EXCLUDE_LEVERAGED", "true")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on"),
+            discovery_exclude_stablecoins=source_env.get("DISCOVERY_EXCLUDE_STABLECOINS", "true")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on"),
+            scan_interval_seconds=float(source_env.get("SCAN_INTERVAL_SECONDS", "300.0")),
+            alert_throttle_limit=int(source_env.get("ALERT_THROTTLE_LIMIT", "15")),
+            trade_plan_stop_loss_multiplier=float(source_env.get("TRADE_PLAN_STOP_LOSS_MULTIPLIER", "1.5")),
+            trade_plan_tp1_multiplier=float(source_env.get("TRADE_PLAN_TP1_MULTIPLIER", "1.0")),
+            trade_plan_tp2_multiplier=float(source_env.get("TRADE_PLAN_TP2_MULTIPLIER", "2.0")),
+            trade_plan_tp3_multiplier=float(source_env.get("TRADE_PLAN_TP3_MULTIPLIER", "3.0")),
+            market_data_mode=source_env.get("MARKET_DATA_MODE", "WS_PRIMARY_WITH_REST_FALLBACK").strip().upper(),
+            websocket_enabled=source_env.get("WEBSOCKET_ENABLED", "true")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on"),
+            ws_max_buffer_capacity=int(source_env.get("WS_MAX_BUFFER_CAPACITY", "500")),
+            ws_queue_maxsize=int(source_env.get("WS_QUEUE_MAXSIZE", "1000")),
+            ws_max_reconnect_attempts=int(source_env.get("WS_MAX_RECONNECT_ATTEMPTS", "10")),
+            ws_heartbeat_interval_seconds=float(source_env.get("WS_HEARTBEAT_INTERVAL_SECONDS", "30.0")),
+            ws_idle_timeout_seconds=float(source_env.get("WS_IDLE_TIMEOUT_SECONDS", "60.0")),
+            ws_rest_recovery_timeout_seconds=float(source_env.get("WS_REST_RECOVERY_TIMEOUT_SECONDS", "10.0")),
+            ws_rest_recovery_max_candles=int(source_env.get("WS_REST_RECOVERY_MAX_CANDLES", "1000")),
         )
 
     def validate(self, env: Mapping[str, str] | None = None) -> None:
@@ -223,6 +352,46 @@ class AppConfig:
         if self.scanner_state_file_path is not None:
             if not isinstance(self.scanner_state_file_path, str) or not self.scanner_state_file_path.strip():
                 raise ValueError("SCANNER_STATE_FILE_PATH must be a non-empty string if configured.")
+        if self.discovery_min_24h_volume < 0:
+            raise ValueError("DISCOVERY_MIN_24H_VOLUME must be non-negative.")
+        if self.discovery_refresh_interval_seconds <= 0:
+            raise ValueError("DISCOVERY_REFRESH_INTERVAL_SECONDS must be greater than zero.")
+        if self.discovery_batch_size <= 0:
+            raise ValueError("DISCOVERY_BATCH_SIZE must be greater than zero.")
+        if self.scan_interval_seconds <= 0:
+            raise ValueError("SCAN_INTERVAL_SECONDS must be greater than zero.")
+        if self.alert_throttle_limit <= 0:
+            raise ValueError("ALERT_THROTTLE_LIMIT must be greater than zero.")
+        if self.trade_plan_stop_loss_multiplier <= 0:
+            raise ValueError("TRADE_PLAN_STOP_LOSS_MULTIPLIER must be greater than zero.")
+        if self.trade_plan_tp1_multiplier <= 0:
+            raise ValueError("TRADE_PLAN_TP1_MULTIPLIER must be greater than zero.")
+        if self.trade_plan_tp2_multiplier <= self.trade_plan_tp1_multiplier:
+            raise ValueError("TRADE_PLAN_TP2_MULTIPLIER must be strictly greater than TRADE_PLAN_TP1_MULTIPLIER.")
+        if self.trade_plan_tp3_multiplier <= self.trade_plan_tp2_multiplier:
+            raise ValueError("TRADE_PLAN_TP3_MULTIPLIER must be strictly greater than TRADE_PLAN_TP2_MULTIPLIER.")
+        if self.market_data_mode not in VALID_MARKET_DATA_MODES:
+            raise ValueError(
+                f"Invalid MARKET_DATA_MODE: '{self.market_data_mode}'. Must be one of {VALID_MARKET_DATA_MODES}."
+            )
+        if self.market_data_mode == "WS_PRIMARY_WITH_REST_FALLBACK" and not self.websocket_enabled:
+            raise ValueError(
+                "Safety Violation: WEBSOCKET_ENABLED must be True when MARKET_DATA_MODE is 'WS_PRIMARY_WITH_REST_FALLBACK'."
+            )
+        if self.ws_max_buffer_capacity <= 0:
+            raise ValueError("WS_MAX_BUFFER_CAPACITY must be greater than zero.")
+        if self.ws_queue_maxsize <= 0:
+            raise ValueError("WS_QUEUE_MAXSIZE must be greater than zero.")
+        if self.ws_max_reconnect_attempts <= 0:
+            raise ValueError("WS_MAX_RECONNECT_ATTEMPTS must be greater than zero.")
+        if self.ws_heartbeat_interval_seconds <= 0:
+            raise ValueError("WS_HEARTBEAT_INTERVAL_SECONDS must be greater than zero.")
+        if self.ws_idle_timeout_seconds <= 0:
+            raise ValueError("WS_IDLE_TIMEOUT_SECONDS must be greater than zero.")
+        if self.ws_rest_recovery_timeout_seconds <= 0:
+            raise ValueError("WS_REST_RECOVERY_TIMEOUT_SECONDS must be greater than zero.")
+        if self.ws_rest_recovery_max_candles <= 0:
+            raise ValueError("WS_REST_RECOVERY_MAX_CANDLES must be greater than zero.")
 
     def to_dict(self) -> dict[str, Any]:
         """Convert configuration settings to a dictionary."""
@@ -243,6 +412,28 @@ class AppConfig:
             "market_data_cache_max_entries": self.market_data_cache_max_entries,
             "market_data_freshness_max_age_seconds": self.market_data_freshness_max_age_seconds,
             "scanner_state_file_path": self.scanner_state_file_path,
+            "market_discovery_enabled": self.market_discovery_enabled,
+            "discovery_quote_asset": self.discovery_quote_asset,
+            "discovery_min_24h_volume": self.discovery_min_24h_volume,
+            "discovery_refresh_interval_seconds": self.discovery_refresh_interval_seconds,
+            "discovery_batch_size": self.discovery_batch_size,
+            "discovery_exclude_leveraged": self.discovery_exclude_leveraged,
+            "discovery_exclude_stablecoins": self.discovery_exclude_stablecoins,
+            "scan_interval_seconds": self.scan_interval_seconds,
+            "alert_throttle_limit": self.alert_throttle_limit,
+            "trade_plan_stop_loss_multiplier": self.trade_plan_stop_loss_multiplier,
+            "trade_plan_tp1_multiplier": self.trade_plan_tp1_multiplier,
+            "trade_plan_tp2_multiplier": self.trade_plan_tp2_multiplier,
+            "trade_plan_tp3_multiplier": self.trade_plan_tp3_multiplier,
+            "market_data_mode": self.market_data_mode,
+            "websocket_enabled": self.websocket_enabled,
+            "ws_max_buffer_capacity": self.ws_max_buffer_capacity,
+            "ws_queue_maxsize": self.ws_queue_maxsize,
+            "ws_max_reconnect_attempts": self.ws_max_reconnect_attempts,
+            "ws_heartbeat_interval_seconds": self.ws_heartbeat_interval_seconds,
+            "ws_idle_timeout_seconds": self.ws_idle_timeout_seconds,
+            "ws_rest_recovery_timeout_seconds": self.ws_rest_recovery_timeout_seconds,
+            "ws_rest_recovery_max_candles": self.ws_rest_recovery_max_candles,
         }
 
     def to_safe_dict(self) -> dict[str, Any]:

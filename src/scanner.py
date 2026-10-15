@@ -45,6 +45,29 @@ logger = logging.getLogger(__name__)
 
 
 # ==============================================================================
+# Scanner Telemetry & Metrics
+# ==============================================================================
+
+@dataclass(frozen=True)
+class ScanMetrics:
+    """Telemetry metrics captured from a single market scanner execution pass."""
+
+    total_markets: int
+    eligible_count: int
+    excluded_count: int
+    scanned_count: int
+    failure_count: int
+    alert_count: int
+    duration_seconds: float
+    batch_symbols: tuple[str, ...]
+    timestamp_ms: int
+    timeframe: str = "5m"
+    data_source: str = "REST"
+    fallback_reasons: tuple[str, ...] = ()
+    discovery_error: str | None = None
+
+
+# ==============================================================================
 # Scanner Configuration
 # ==============================================================================
 
@@ -52,11 +75,11 @@ logger = logging.getLogger(__name__)
 class ScannerConfig:
     """Immutable configuration container for market scanning operations.
 
-    Note on Automatic Watchlist Integration:
-    In automatic watchlist mode (to be integrated in subsequent scanner steps),
-    the scanner runner should resolve symbols via AppConfig.default_symbols
-    (from src.config.load_config().default_symbols) when configured with
-    automatic mode.
+    Note on Automatic Market Discovery:
+    When discovery_service is provided or automatic discovery is enabled,
+    the scanner queries dynamic eligible markets from exchange metadata
+    in fair rotating batches respecting API rate limits or randomly selecting
+    eligible coins across the entire market.
     """
 
     symbols: tuple[str, ...] = ("BTCUSDT", "ETHUSDT")
@@ -66,6 +89,11 @@ class ScannerConfig:
     alert_on_signals: tuple[str, ...] = (SIGNAL_BUY, SIGNAL_SELL)
     max_dedup_history: int = 1000
     state_file_path: str | Path | None = None
+    discovery_service: Any | None = None
+    batch_size: int | None = None
+    alert_throttle_limit: int = 15
+    selection_mode: str | None = None
+    selection_count: int = 1
 
     def __post_init__(self) -> None:
         """Strictly validate and normalize all scanner configuration parameters."""
@@ -153,15 +181,62 @@ class ScannerConfig:
                 f"max_dedup_history must be strictly positive, got {self.max_dedup_history}."
             )
 
-        # 7. Deduplication capacity must be at least the number of configured symbols
-        # to ensure a single watchlist scan cannot evict its own entries.
-        if self.max_dedup_history < len(self.symbols):
+        # 7. Selection mode validation
+        if self.selection_mode is None:
+            if self.batch_size is not None:
+                norm_mode = "batch"
+            else:
+                norm_mode = "random"
+        else:
+            if not isinstance(self.selection_mode, str) or not self.selection_mode.strip():
+                raise ValidationError("selection_mode cannot be empty.")
+            norm_mode = self.selection_mode.strip().lower()
+            if norm_mode not in ("random", "batch", "watchlist"):
+                raise ValidationError(
+                    f"Invalid selection_mode {self.selection_mode!r}; expected 'random', 'batch', or 'watchlist'."
+                )
+        object.__setattr__(self, "selection_mode", norm_mode)
+
+        # 8. Selection count validation
+        if (
+            isinstance(self.selection_count, bool)
+            or not isinstance(self.selection_count, int)
+            or self.selection_count <= 0
+        ):
+            raise ValidationError(
+                f"selection_count must be a positive integer, got {self.selection_count!r}."
+            )
+
+        # 9. Deduplication capacity must be at least the number of configured symbols
+        # to ensure a single watchlist scan cannot evict its own entries (unless dynamic discovery provides symbols).
+        if self.discovery_service is None and self.max_dedup_history < len(self.symbols):
             raise ValidationError(
                 f"max_dedup_history ({self.max_dedup_history}) must be at least the number of "
                 f"configured symbols ({len(self.symbols)}) to prevent watchlist self-eviction during a single scan."
             )
 
-        # 8. State file path validation
+        # 10. Batch size validation (optional)
+        if self.batch_size is not None:
+            if (
+                isinstance(self.batch_size, bool)
+                or not isinstance(self.batch_size, int)
+                or self.batch_size <= 0
+            ):
+                raise ValidationError(
+                    f"batch_size must be a positive integer, got {self.batch_size!r}."
+                )
+
+        # 11. Alert throttle limit validation
+        if (
+            isinstance(self.alert_throttle_limit, bool)
+            or not isinstance(self.alert_throttle_limit, int)
+            or self.alert_throttle_limit <= 0
+        ):
+            raise ValidationError(
+                f"alert_throttle_limit must be a positive integer, got {self.alert_throttle_limit!r}."
+            )
+
+        # 12. State file path validation
         if self.state_file_path is not None:
             if isinstance(self.state_file_path, bool) or not isinstance(self.state_file_path, (str, Path)):
                 raise ValidationError(
@@ -688,6 +763,8 @@ class MarketScanner:
         candlestick_client: CandlestickClient,
         signal_engine: SignalEngine,
         deduplicator: AlertDeduplicator | None = None,
+        discovery_service: Any | None = None,
+        websocket_runtime: Any | None = None,
     ) -> None:
         """Initialize market scanner with validated dependencies and deduplication capacity.
 
@@ -697,6 +774,8 @@ class MarketScanner:
             signal_engine: SignalEngine instance for evaluating trading signals.
             deduplicator: Optional AlertDeduplicator instance. If None, initialized using
                           config.max_dedup_history.
+            discovery_service: Optional dynamic MarketDiscoveryService instance.
+            websocket_runtime: Optional WebSocketRuntime coordinator instance.
 
         Raises:
             ValidationError: If any dependency is invalid or if deduplicator capacity
@@ -706,7 +785,10 @@ class MarketScanner:
             raise ValidationError(
                 f"Expected ScannerConfig instance for config, got {type(config).__name__}."
             )
-        if not isinstance(candlestick_client, CandlestickClient):
+        if not (
+            isinstance(candlestick_client, CandlestickClient)
+            or (hasattr(candlestick_client, "get_candles") and callable(getattr(candlestick_client, "get_candles", None)))
+        ):
             raise ValidationError(
                 f"Expected CandlestickClient instance for candlestick_client, got {type(candlestick_client).__name__}."
             )
@@ -727,10 +809,14 @@ class MarketScanner:
                 )
             dedup = deduplicator
 
+        resolved_discovery = (
+            discovery_service if discovery_service is not None else config.discovery_service
+        )
+
         # Deduplication Capacity Protection:
         # Ensure deduplicator capacity is at least equal to the watchlist size so a single
         # scan pass over the configured symbols cannot evict its own entries.
-        if dedup.max_history < len(config.symbols):
+        if resolved_discovery is None and dedup.max_history < len(config.symbols):
             raise ValidationError(
                 f"AlertDeduplicator capacity ({dedup.max_history}) must be at least the "
                 f"number of configured symbols ({len(config.symbols)}) to prevent self-eviction during a single scan."
@@ -740,7 +826,15 @@ class MarketScanner:
         self._candlestick_client = candlestick_client
         self._signal_engine = signal_engine
         self._deduplicator = dedup
+        self._discovery_service = resolved_discovery
+        self._websocket_runtime = websocket_runtime
         self._last_successful_market_data_time: int | None = None
+        self._last_scan_metrics: ScanMetrics | None = None
+
+    @property
+    def websocket_runtime(self) -> Any | None:
+        """Attached WebSocketRuntime coordinator instance or None."""
+        return self._websocket_runtime
 
     @property
     def config(self) -> ScannerConfig:
@@ -761,6 +855,16 @@ class MarketScanner:
     def deduplicator(self) -> AlertDeduplicator:
         """Injected bounded in-memory alert deduplicator."""
         return self._deduplicator
+
+    @property
+    def discovery_service(self) -> Any | None:
+        """Injected or configured MarketDiscoveryService instance, or None."""
+        return self._discovery_service
+
+    @property
+    def last_scan_metrics(self) -> ScanMetrics | None:
+        """Telemetry metrics from the most recent scan_once execution."""
+        return self._last_scan_metrics
 
     @property
     def last_successful_market_data_time(self) -> int | None:
@@ -890,21 +994,23 @@ class MarketScanner:
     def scan_once(
         self,
         *,
+        symbols: Sequence[str] | None = None,
         reference_time_ms: int | None = None,
     ) -> list[ScannerAlert]:
-        """Scan all configured symbols once and return newly generated alerts.
+        """Scan configured or discovered symbols once and return newly generated alerts.
 
         Handles per-symbol data and analysis failures gracefully without aborting
-        the scan across the remaining symbols in the watchlist.
+        the scan across the remaining symbols in the batch.
 
         Args:
+            symbols: Optional explicit list of symbols to scan in this pass.
             reference_time_ms: Optional explicit reference timestamp in epoch ms.
 
         Returns:
             List of newly generated, non-duplicate ScannerAlert instances.
 
         Raises:
-            ValidationError: If reference_time_ms is invalid.
+            ValidationError: If reference_time_ms or symbols argument is invalid.
         """
         if reference_time_ms is not None:
             if (
@@ -916,24 +1022,142 @@ class MarketScanner:
                     f"reference_time_ms must be a positive integer epoch timestamp, got {reference_time_ms!r}."
                 )
 
+        discovery_error: str | None = None
+        total_markets = 0
+        eligible_count = 0
+        excluded_count = 0
+
+        if symbols is not None:
+            if isinstance(symbols, (str, bytes)) or not isinstance(symbols, (list, tuple, set, frozenset)):
+                raise ValidationError(f"symbols must be a collection of strings, got {type(symbols).__name__}.")
+            target_symbols = tuple(validate_symbol(s) for s in symbols)
+            total_markets = len(target_symbols)
+            eligible_count = len(target_symbols)
+        elif self._discovery_service is not None:
+            try:
+                if self._config.selection_mode == "random":
+                    target_symbols = self._discovery_service.get_random_symbols(
+                        count=self._config.selection_count
+                    )
+                else:
+                    target_symbols = tuple(
+                        self._discovery_service.get_next_batch(batch_size=self._config.batch_size)
+                    )
+            except Exception as exc:
+                discovery_error = str(exc)
+                logger.error(
+                    "Market discovery failed: %s; skipping scan pass without reverting to static symbols.",
+                    exc,
+                )
+                target_symbols = ()
+
+            if hasattr(self._discovery_service, "get_summary"):
+                try:
+                    summary = self._discovery_service.get_summary()
+                    total_markets = summary.get("total_markets", 0)
+                    eligible_count = summary.get("eligible_markets", 0)
+                    excluded_count = summary.get("excluded_markets", 0)
+                except Exception:
+                    pass
+
+            if not target_symbols:
+                if discovery_error is None:
+                    discovery_error = "No eligible trading pairs found during market discovery."
+                logger.warning("%s Skipping scan pass.", discovery_error)
+        elif self._config.selection_mode == "watchlist":
+            target_symbols = self._config.symbols
+            total_markets = len(target_symbols)
+            eligible_count = len(target_symbols)
+        else:
+            target_symbols = self._config.symbols
+            total_markets = len(target_symbols)
+            eligible_count = len(target_symbols)
+
+        # Provider baseline telemetry
+        initial_hits = 0
+        initial_fallbacks = 0
+        initial_reasons: dict[str, int] = {}
+        provider = self._candlestick_client
+        if hasattr(provider, "metrics") and isinstance(getattr(provider, "metrics", None), dict):
+            m = provider.metrics
+            initial_hits = m.get("buffer_hits", 0)
+            initial_fallbacks = m.get("rest_fallbacks", 0)
+            initial_reasons = dict(m.get("fallback_reasons", {}))
+
+        start_time_mono = time.monotonic()
         alerts: list[ScannerAlert] = []
-        for sym in self._config.symbols:
+        failure_count = 0
+        scanned_count = 0
+
+        # Ensure WebSocket stream subscription if runtime is configured
+        if self._websocket_runtime is not None and hasattr(self._websocket_runtime, "ensure_subscribed"):
+            for sym in target_symbols:
+                try:
+                    self._websocket_runtime.ensure_subscribed(sym, self._config.timeframe)
+                except Exception as sub_err:
+                    logger.warning("Error ensuring WebSocket subscription for %s: %s", sym, sub_err)
+
+        for sym in target_symbols:
             try:
                 alert = self.scan_symbol(
                     symbol=sym,
                     timeframe=self._config.timeframe,
                     reference_time_ms=reference_time_ms,
                 )
+                scanned_count += 1
                 if alert is not None:
                     alerts.append(alert)
             except MarketDataError as exc:
-                # Narrow domain exception handling: resilience against single-symbol failures
+                failure_count += 1
                 logger.warning(
                     "Market scan error for symbol %s: %s; continuing watchlist scan.",
                     sym,
                     exc,
                 )
                 continue
+
+        duration_sec = max(0.0, time.monotonic() - start_time_mono)
+        now_ms = reference_time_ms if reference_time_ms is not None else int(time.time() * 1000)
+
+        # Determine actual market-data source
+        data_source = "REST"
+        fallback_reasons: tuple[str, ...] = ()
+        if hasattr(provider, "metrics") and isinstance(getattr(provider, "metrics", None), dict):
+            m = provider.metrics
+            delta_hits = m.get("buffer_hits", 0) - initial_hits
+            delta_fallbacks = m.get("rest_fallbacks", 0) - initial_fallbacks
+            new_reasons: list[str] = []
+            curr_reasons = m.get("fallback_reasons", {})
+            for r_key, r_cnt in curr_reasons.items():
+                if r_cnt > initial_reasons.get(r_key, 0):
+                    new_reasons.append(r_key)
+            fallback_reasons = tuple(new_reasons)
+
+            if delta_hits > 0 and delta_fallbacks == 0:
+                data_source = "WebSocket Primary"
+            elif delta_fallbacks > 0:
+                reasons_str = f" ({', '.join(fallback_reasons)})" if fallback_reasons else ""
+                data_source = f"REST Fallback{reasons_str}"
+            elif getattr(provider, "mode", None) and str(getattr(provider, "mode")).endswith("REST_ONLY"):
+                data_source = "REST Only"
+            else:
+                data_source = "WebSocket Primary"
+
+        self._last_scan_metrics = ScanMetrics(
+            total_markets=total_markets,
+            eligible_count=eligible_count,
+            excluded_count=excluded_count,
+            scanned_count=scanned_count,
+            failure_count=failure_count,
+            alert_count=len(alerts),
+            duration_seconds=duration_sec,
+            batch_symbols=target_symbols,
+            timestamp_ms=now_ms,
+            timeframe=self._config.timeframe,
+            data_source=data_source,
+            fallback_reasons=fallback_reasons,
+            discovery_error=discovery_error,
+        )
 
         return alerts
 

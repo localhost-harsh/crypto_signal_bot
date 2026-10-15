@@ -1214,3 +1214,80 @@ class TestTelegramCommandListener:
             stopped = listener.stop(timeout_seconds=0.05)
             assert stopped is False
             assert any("did not terminate within" in str(c) for c in mock_warn.call_args_list)
+
+    def test_listener_timeout_handling_clean_cycle(self) -> None:
+        """Verify TelegramTimeoutError during long polling returns 0 and does not penalize consecutive errors."""
+        from src.telegram_notifier import TelegramTimeoutError
+
+        client = self._make_client()
+        mock_sleep = MagicMock()
+        listener = TelegramCommandListener(client, sleep_fn=mock_sleep)
+
+        with patch.object(client, "get_updates", side_effect=TelegramTimeoutError("Read timed out")), \
+             patch("src.telegram_commands.logger.debug") as mock_debug:
+            processed = listener.poll_once()
+            assert processed == 0
+            assert listener.consecutive_errors_count == 0
+            mock_sleep.assert_not_called()
+            assert any("timed out with no updates" in str(c) for c in mock_debug.call_args_list)
+
+    def test_listener_connection_reset_reconnection_backoff(self) -> None:
+        """Verify TelegramConnectionResetError triggers distinct connection-drop backoff."""
+        from src.telegram_notifier import TelegramConnectionResetError
+
+        client = self._make_client()
+        mock_sleep = MagicMock()
+        listener = TelegramCommandListener(client, sleep_fn=mock_sleep)
+
+        with patch.object(client, "get_updates", side_effect=TelegramConnectionResetError("Connection reset by peer")), \
+             patch("src.telegram_commands.logger.warning") as mock_warn:
+            processed = listener.poll_once()
+            assert processed == 0
+            assert listener.consecutive_errors_count == 1
+            mock_sleep.assert_called_once()
+            assert any("connection dropped or reset" in str(c) for c in mock_warn.call_args_list)
+
+    def test_listener_server_error_distinct_handling(self) -> None:
+        """Verify TelegramServerError triggers distinct 5xx backoff."""
+        from src.telegram_notifier import TelegramServerError
+
+        client = self._make_client()
+        mock_sleep = MagicMock()
+        listener = TelegramCommandListener(client, sleep_fn=mock_sleep)
+
+        with patch.object(client, "get_updates", side_effect=TelegramServerError("Internal Server Error", status_code=502)), \
+             patch("src.telegram_commands.logger.warning") as mock_warn:
+            processed = listener.poll_once()
+            assert processed == 0
+            assert listener.consecutive_errors_count == 1
+            mock_sleep.assert_called_once()
+            assert any("Telegram server error" in str(c) for c in mock_warn.call_args_list)
+
+    def test_listener_rate_limit_respects_retry_after(self) -> None:
+        """Verify TelegramRateLimitError uses explicit retry_after when provided."""
+        from src.telegram_notifier import TelegramRateLimitError
+
+        client = self._make_client()
+        mock_sleep = MagicMock()
+        listener = TelegramCommandListener(client, sleep_fn=mock_sleep)
+
+        with patch.object(client, "get_updates", side_effect=TelegramRateLimitError("Too Many Requests", retry_after=7)), \
+             patch("src.telegram_commands.logger.warning") as mock_warn:
+            processed = listener.poll_once()
+            assert processed == 0
+            assert listener.consecutive_errors_count == 1
+            mock_sleep.assert_called_once_with(7.0)
+            assert any("rate limit exceeded" in str(c) for c in mock_warn.call_args_list)
+
+    def test_listener_prompt_shutdown_skips_backoff(self) -> None:
+        """Verify that when stop_event is set during error recovery, sleeping is skipped."""
+        from src.telegram_notifier import TelegramConnectionResetError
+
+        client = self._make_client()
+        mock_sleep = MagicMock()
+        listener = TelegramCommandListener(client, sleep_fn=mock_sleep)
+        listener.stop_event.set()
+
+        # Should immediately return 0 before network call
+        assert listener.poll_once() == 0
+        mock_sleep.assert_not_called()

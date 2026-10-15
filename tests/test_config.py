@@ -352,3 +352,43 @@ def test_app_config_scanner_state_file_path(monkeypatch):
     # 3. Custom env mapping
     cfg_custom = AppConfig.from_env({"SCANNER_STATE_FILE_PATH": "state.json"})
     assert cfg_custom.scanner_state_file_path == "state.json"
+
+
+def test_market_data_mode_defaults_and_validation(monkeypatch):
+    """Verify market_data_mode defaults to WS_PRIMARY_WITH_REST_FALLBACK and validates correctly."""
+    # 1. Defaults (WS_PRIMARY_WITH_REST_FALLBACK)
+    cfg = AppConfig()
+    cfg.validate()
+    assert cfg.market_data_mode == "WS_PRIMARY_WITH_REST_FALLBACK"
+    assert cfg.websocket_enabled is True
+    assert cfg.ws_max_buffer_capacity == 500
+    assert cfg.ws_queue_maxsize == 1000
+
+    # 2. Explicit REST_ONLY rollback configuration
+    monkeypatch.setenv("MARKET_DATA_MODE", "REST_ONLY")
+    monkeypatch.setenv("WEBSOCKET_ENABLED", "false")
+    cfg_rest = load_config()
+    assert cfg_rest.market_data_mode == "REST_ONLY"
+    assert cfg_rest.websocket_enabled is False
+
+    # 3. Invalid mode
+    monkeypatch.setenv("MARKET_DATA_MODE", "INVALID_MODE")
+    with pytest.raises(ValueError, match="Invalid MARKET_DATA_MODE"):
+        load_config()
+
+    # 4. WS_PRIMARY requires WEBSOCKET_ENABLED=True
+    monkeypatch.setenv("MARKET_DATA_MODE", "WS_PRIMARY_WITH_REST_FALLBACK")
+    monkeypatch.setenv("WEBSOCKET_ENABLED", "false")
+    with pytest.raises(ValueError, match="WEBSOCKET_ENABLED must be True"):
+        load_config()
+
+    # 5. Valid WS_PRIMARY configuration
+    monkeypatch.setenv("WEBSOCKET_ENABLED", "true")
+    cfg_ws = load_config()
+    assert cfg_ws.market_data_mode == "WS_PRIMARY_WITH_REST_FALLBACK"
+    assert cfg_ws.websocket_enabled is True
+
+    # 6. Invalid numeric limit
+    monkeypatch.setenv("WS_MAX_BUFFER_CAPACITY", "0")
+    with pytest.raises(ValueError, match="WS_MAX_BUFFER_CAPACITY must be greater than zero"):
+        load_config()

@@ -1841,3 +1841,179 @@ def test_run_scanner_accepts_listener_parameters() -> None:
         telegram_listener_enabled=False,
     )
     assert res == 1
+
+
+# ==============================================================================
+# Milestone 4.64 Locking & Reliability Tests (REL-01, FIX-03)
+# ==============================================================================
+
+def test_scanner_runner_sqlite_lock_acquisition_and_release(tmp_path: Path) -> None:
+    """Verify ScannerRunner acquires process lock for SQLite backend and releases it upon normal completion."""
+    from src.paper_portfolio import StateFileLock
+    from src.forward_tracking import create_forward_tracking_manager
+
+    db_path = tmp_path / "test_tracking.db"
+    ft_mgr = create_forward_tracking_manager(
+        backend="sqlite",
+        db_path_or_url=str(db_path),
+    )
+    mock_scanner = MockScanner()
+    runner = ScannerRunner(
+        scanner=mock_scanner,
+        forward_tracking_manager=ft_mgr,
+    )
+
+    # Before run, lock should be free
+    with StateFileLock(str(db_path)):
+        pass
+
+    completed = runner.run(max_iterations=1)
+    assert completed == 1
+
+    # After run, lock should be released cleanly
+    with StateFileLock(str(db_path)):
+        pass
+
+
+def test_scanner_runner_sqlite_lock_contention_fails_promptly(tmp_path: Path) -> None:
+    """Verify that a second scanner instance targeting the same SQLite DB raises PortfolioLockError."""
+    from src.paper_portfolio import PortfolioLockError, StateFileLock
+    from src.forward_tracking import create_forward_tracking_manager
+
+    db_path = tmp_path / "contended_tracking.db"
+    ft_mgr = create_forward_tracking_manager(
+        backend="sqlite",
+        db_path_or_url=str(db_path),
+    )
+    mock_scanner = MockScanner()
+    runner = ScannerRunner(
+        scanner=mock_scanner,
+        forward_tracking_manager=ft_mgr,
+    )
+
+    # Hold lock externally to simulate another scanner running
+    with StateFileLock(str(db_path)):
+        with pytest.raises(PortfolioLockError, match="is already locked by another running process"):
+            runner.run(max_iterations=1)
+
+
+def test_scanner_runner_main_sqlite_lock_contention_exits_code_1(tmp_path: Path) -> None:
+    """Verify main() CLI exits with status code 1 when process lock contention occurs."""
+    from src.paper_portfolio import StateFileLock
+
+    db_path = tmp_path / "contended_cli.db"
+
+    # Pre-acquire the lock
+    with StateFileLock(str(db_path)):
+        with patch("sys.argv", [
+            "scanner_runner",
+            "--forward-tracking-backend", "sqlite",
+            "--forward-tracking-db", str(db_path),
+            "--iterations", "1",
+        ]), patch("sys.stderr.write"):
+            exit_code = main()
+            assert exit_code == 1
+
+
+def test_scanner_runner_independent_sqlite_dbs_do_not_block(tmp_path: Path) -> None:
+    """Verify two scanners targeting different SQLite DB paths do not block each other."""
+    from src.paper_portfolio import StateFileLock
+    from src.forward_tracking import create_forward_tracking_manager
+
+    db1 = tmp_path / "db1.db"
+    db2 = tmp_path / "db2.db"
+
+    with StateFileLock(str(db1)):
+        # While db1 is locked, runner targeting db2 should run without error
+        ft_mgr2 = create_forward_tracking_manager(
+            backend="sqlite",
+            db_path_or_url=str(db2),
+        )
+        mock_scanner = MockScanner()
+        runner2 = ScannerRunner(
+            scanner=mock_scanner,
+            forward_tracking_manager=ft_mgr2,
+        )
+        assert runner2.run(max_iterations=1) == 1
+
+
+def test_process_forward_tracking_outcomes_handles_symbol_not_found(tmp_path: Path) -> None:
+    """Verify SymbolNotFoundError marks active records as EXPIRED_DELISTED without crashing cycle."""
+    from src.market_data import SymbolNotFoundError
+    from src.forward_tracking import create_forward_tracking_manager
+
+    mgr = create_forward_tracking_manager(backend="json", state_file_path=str(tmp_path / "tracking.json"))
+    rec = mgr.record_decision(
+        symbol="DELISTUSDT",
+        timeframe="1h",
+        candle_close_time=1_700_000_000_000,
+        baseline_signal="BUY",
+    )
+    rec.status = "ACTIVE"
+    rec.baseline_status = "ACTIVE"
+    rec.fill_price = 10.0
+    rec.fill_time_ms = 1_700_000_000_000
+    rec.baseline_fill_price = 10.0
+    rec.baseline_fill_time_ms = 1_700_000_000_000
+    mgr._backend.save_updated_records([rec])
+
+    # Mock candlestick client raising SymbolNotFoundError
+    mock_candlestick = MagicMock(spec=CandlestickClient)
+    mock_candlestick.get_candles.side_effect = SymbolNotFoundError("Symbol DELISTUSDT is delisted or not found")
+
+    mock_scanner = MockScanner()
+    mock_scanner._candlestick_client = mock_candlestick
+    runner = ScannerRunner(
+        scanner=mock_scanner,
+        forward_tracking_manager=mgr,
+    )
+
+    # Process outcomes
+    runner.process_forward_tracking_outcomes()
+
+    # Re-fetch record and verify
+    updated_rec = mgr.get_record(rec.signal_id)
+    assert updated_rec is not None
+    assert updated_rec.status == "EXPIRED"
+    assert updated_rec.outcome == "EXPIRED_DELISTED"
+    assert updated_rec.exit_price is None
+    assert updated_rec.gross_pnl is None
+
+
+def test_process_forward_tracking_outcomes_transient_error_preserves_position(tmp_path: Path) -> None:
+    """Verify transient NetworkError leaves position ACTIVE and does not expire it."""
+    from src.forward_tracking import create_forward_tracking_manager
+
+    mgr = create_forward_tracking_manager(backend="json", state_file_path=str(tmp_path / "tracking.json"))
+    rec = mgr.record_decision(
+        symbol="BTCUSDT",
+        timeframe="1h",
+        candle_close_time=1_700_000_000_000,
+        baseline_signal="BUY",
+    )
+    rec.status = "ACTIVE"
+    rec.baseline_status = "ACTIVE"
+    rec.fill_price = 10.0
+    rec.fill_time_ms = 1_700_000_000_000
+    rec.baseline_fill_price = 10.0
+    rec.baseline_fill_time_ms = 1_700_000_000_000
+    mgr._backend.save_updated_records([rec])
+
+    # Mock candlestick client raising NetworkError (transient error)
+    mock_candlestick = MagicMock(spec=CandlestickClient)
+    mock_candlestick.get_candles.side_effect = NetworkError("Connection timed out")
+
+    mock_scanner = MockScanner()
+    mock_scanner._candlestick_client = mock_candlestick
+    runner = ScannerRunner(
+        scanner=mock_scanner,
+        forward_tracking_manager=mgr,
+    )
+
+    with pytest.raises(NetworkError, match="Connection timed out"):
+        runner.process_forward_tracking_outcomes()
+
+    # Position must REMAIN ACTIVE! Never expired due to transient network glitch
+    updated_rec = mgr.get_record(rec.signal_id)
+    assert updated_rec is not None
+    assert updated_rec.status == "ACTIVE"
